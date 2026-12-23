@@ -5,6 +5,7 @@ import {
   push,
   ref,
   runTransaction,
+  serverTimestamp,
   set,
   Unsubscribe,
 } from 'firebase/database';
@@ -43,6 +44,44 @@ export interface JoinOnlineResult {
   waitingRoom?: WaitingRoomState;
   matchSnapshot?: OnlineMatchSnapshot;
   error?: string;
+}
+
+const LOCAL_MATCH_PREFIX = 'okey17_local_mp_match_';
+const LOCAL_CHAT_PREFIX = 'okey17_local_mp_chat_';
+const LOCAL_MP_CHANNEL = 'okey17_local_mp_sync';
+
+function postLocalMpMessage(payload: unknown): void {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel(LOCAL_MP_CHANNEL);
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {
+    // Ignore unsupported environments
+  }
+}
+
+function loadLocalMpMatch(roomCode: string): OnlineMatchSnapshot | null {
+  try {
+    const raw = localStorage.getItem(`${LOCAL_MATCH_PREFIX}${roomCode.toUpperCase()}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as OnlineMatchSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalMpMatch(snap: OnlineMatchSnapshot): void {
+  try {
+    localStorage.setItem(
+      `${LOCAL_MATCH_PREFIX}${snap.roomCode.toUpperCase()}`,
+      JSON.stringify(snap)
+    );
+  } catch {
+    // Ignore quota errors
+  }
+  postLocalMpMessage({ type: 'match_update', snapshot: snap });
 }
 
 export function isOnlineMultiplayerEnabled(): boolean {
@@ -123,6 +162,12 @@ export async function createOnlineWaitingRoom(params: {
 
   const db = getRealtimeDb();
   if (!db) {
+    try {
+      localStorage.removeItem(`${LOCAL_MATCH_PREFIX}${code}`);
+      localStorage.removeItem(`${LOCAL_CHAT_PREFIX}${code}`);
+    } catch {
+      // Ignore storage errors
+    }
     saveAndBroadcastRoom(room);
     return room;
   }
@@ -166,26 +211,63 @@ export async function joinOnlineRoomByCode(params: {
   const db = getRealtimeDb();
 
   if (!db) {
-    // Local / Multi-tab fallback
+    // Local / Multi-tab fallback: check if an active multi-tab match already exists for reconnect!
+    const activeLocalSnap = loadLocalMpMatch(code);
+    if (activeLocalSnap) {
+      let seatIdx = activeLocalSnap.seatUids.findIndex((uid) => uid === params.player.id);
+      if (seatIdx === -1) {
+        const cleanName = params.player.name.trim().toLowerCase();
+        seatIdx = activeLocalSnap.gameState.players.findIndex(
+          (p, idx) =>
+            activeLocalSnap.seatKinds[idx] === 'human' &&
+            Boolean(p.disconnected || p.botTakeover) &&
+            p.name.trim().toLowerCase() === cleanName
+        );
+      }
+      if (seatIdx !== -1) {
+        return {
+          status: 'active_match',
+          seatIndex: seatIdx,
+          matchSnapshot: activeLocalSnap,
+        };
+      }
+    }
+
     const existing = loadWaitingRoom(code);
     if (!existing) {
-      const created = await createOnlineWaitingRoom({
-        roomCode: code,
-        gameMode: params.fallbackGameMode,
-        host: { ...params.player, isHost: false },
-      });
-      return { status: 'waiting', seatIndex: 0, waitingRoom: created };
+      return {
+        status: 'not_found',
+        error: `#${code} kodlu oda bu tarayıcıda bulunamadı. Farklı cihazdan bağlanıyorsan Firebase (.env) ayarlı olmalıdır!`,
+      };
     }
     const alreadyIdx = existing.seats.findIndex((s) => s?.id === params.player.id);
     if (alreadyIdx !== -1) {
-      return { status: 'waiting', seatIndex: alreadyIdx, waitingRoom: existing };
+      const nextSeats = [...existing.seats];
+      nextSeats[alreadyIdx] = {
+        ...nextSeats[alreadyIdx]!,
+        name: params.player.name,
+        avatar: params.player.avatar,
+        ready: true,
+      };
+      const updated: WaitingRoomState = {
+        ...existing,
+        seats: nextSeats,
+        updatedAt: Date.now(),
+      };
+      saveAndBroadcastRoom(updated);
+      return { status: 'waiting', seatIndex: alreadyIdx, waitingRoom: updated };
     }
     const emptyIdx = existing.seats.findIndex((s) => s === null);
     if (emptyIdx === -1) {
-      return { status: 'full', error: 'Bu oda şu an dolu (4/4)!' };
+      return { status: 'full', error: `#${code} odası şu an dolu (4/4)!` };
     }
     const nextSeats = [...existing.seats];
-    nextSeats[emptyIdx] = { ...params.player, isHost: false, ready: true };
+    nextSeats[emptyIdx] = {
+      ...params.player,
+      kind: 'friend',
+      isHost: false,
+      ready: true,
+    };
     const updated: WaitingRoomState = {
       ...existing,
       seats: nextSeats,
@@ -238,48 +320,65 @@ export async function joinOnlineRoomByCode(params: {
       };
     }
 
-    // 2. Room is in Waiting phase -> atomically join first empty seat via transaction!
-    let assignedSeat = -1;
-    let roomFull = false;
-
-    const tx = await runTransaction(ref(db, `rooms/${code}/waiting`), (current) => {
-      if (!current) return current;
-      const seats = normalizeSeatsFromDb(current.seats);
-      const existingIdx = seats.findIndex((s) => s?.id === params.player.id);
-      if (existingIdx !== -1) {
-        assignedSeat = existingIdx;
-        seats[existingIdx] = {
-          ...seats[existingIdx]!,
-          name: params.player.name,
-          avatar: params.player.avatar,
-          ready: true,
-        };
-      } else {
-        const emptyIdx = seats.findIndex((s) => s === null);
-        if (emptyIdx === -1) {
-          roomFull = true;
-          return; // Abort transaction
-        }
-        assignedSeat = emptyIdx;
-        seats[emptyIdx] = {
-          ...params.player,
-          kind: 'friend',
-          isHost: false,
-          ready: true,
-        };
-      }
+    // 2. Room is in Waiting phase -> read current seats and atomically claim an empty seat!
+    const waitingSnap = await get(ref(db, `rooms/${code}/waiting`));
+    if (!waitingSnap.exists()) {
       return {
-        ...current,
-        seats: seatsToDbMap(seats),
-        updatedAt: Date.now(),
+        status: 'not_found',
+        error: `#${code} kodlu bekleme odası bulunamadı.`,
       };
-    });
+    }
 
-    if (roomFull) {
+    const waitingVal = waitingSnap.val() as Record<string, unknown>;
+    const currentSeats = normalizeSeatsFromDb(waitingVal.seats);
+
+    // Check if already seated in this room
+    let assignedSeat = currentSeats.findIndex((s) => s?.id === params.player.id);
+    const guestRecord: WaitingSeatPlayer = {
+      ...params.player,
+      kind: 'friend',
+      isHost: assignedSeat !== -1 ? Boolean(currentSeats[assignedSeat]?.isHost) : false,
+      ready: true,
+    };
+
+    if (assignedSeat !== -1) {
+      await set(ref(db, `rooms/${code}/waiting/seats/${assignedSeat}`), guestRecord);
+    } else {
+      // Try claiming the first open seat atomically so two friends joining simultaneously never collide
+      for (let i = 0; i < 4; i++) {
+        if (currentSeats[i] !== null) continue;
+        const claimTx = await runTransaction(
+          ref(db, `rooms/${code}/waiting/seats/${i}`),
+          (cur) => {
+            if (cur !== null && cur !== undefined) {
+              return; // Seat already claimed by someone else, abort and try next
+            }
+            return guestRecord;
+          },
+          { applyLocally: false }
+        );
+        if (claimTx.committed) {
+          assignedSeat = i;
+          break;
+        }
+      }
+    }
+
+    if (assignedSeat === -1) {
       return { status: 'full', error: `#${code} odası şu an dolu (4/4)!` };
     }
 
-    const val = tx.snapshot.val();
+    // Touch server timestamp & presence so host's onValue listener fires immediately!
+    await set(ref(db, `rooms/${code}/waiting/updatedAt`), serverTimestamp());
+    await set(ref(db, `rooms/${code}/presence/${assignedSeat}`), {
+      uid: params.player.id,
+      name: params.player.name,
+      online: true,
+      updatedAt: Date.now(),
+    });
+
+    const refreshedSnap = await get(ref(db, `rooms/${code}/waiting`));
+    const val = refreshedSnap.val() as Record<string, unknown> | null;
     if (!val) {
       return { status: 'error', error: 'Odaya bağlanırken bir hata oluştu.' };
     }
@@ -294,7 +393,7 @@ export async function joinOnlineRoomByCode(params: {
 
     return {
       status: 'waiting',
-      seatIndex: assignedSeat >= 0 ? assignedSeat : 0,
+      seatIndex: assignedSeat,
       waitingRoom,
     };
   } catch (err) {
@@ -379,7 +478,10 @@ export async function publishOnlineMatchStart(params: {
   };
 
   const db = getRealtimeDb();
-  if (!db) return snapshot;
+  if (!db) {
+    saveLocalMpMatch(snapshot);
+    return snapshot;
+  }
 
   await set(ref(db, `rooms/${code}/match`), {
     version: 1,
@@ -416,31 +518,46 @@ export async function commitOnlineMatchState(params: {
   const code = params.roomCode.toUpperCase();
   const db = getRealtimeDb();
   if (!db) {
-    return { committed: true, newVersion: params.expectedVersion + 1 };
+    const cur = loadLocalMpMatch(code);
+    const nextVer = (cur?.version ?? params.expectedVersion) + 1;
+    if (cur) {
+      saveLocalMpMatch({
+        ...cur,
+        version: nextVer,
+        gameState: params.nextState,
+        updatedAt: Date.now(),
+        updatedBy: params.actorUid,
+      });
+    }
+    return { committed: true, newVersion: nextVer };
   }
 
   const nextVersion = params.expectedVersion + 1;
-  const result = await runTransaction(ref(db, `rooms/${code}/match`), (current) => {
-    if (!current) return current;
-    const curVer = typeof current.version === 'number' ? current.version : 0;
-    if (curVer !== params.expectedVersion) {
-      // Stale state — abort safely so we don't clobber a newer move!
-      return;
-    }
-    return {
-      ...current,
-      version: nextVersion,
-      stateJson: JSON.stringify(params.nextState),
-      updatedAt: Date.now(),
-      updatedBy: params.actorUid,
-    };
-  });
+  const result = await runTransaction(
+    ref(db, `rooms/${code}/match`),
+    (current) => {
+      if (!current) return current;
+      const curVer = typeof current.version === 'number' ? current.version : 0;
+      if (curVer !== params.expectedVersion) {
+        // Stale state — abort safely so we don't clobber a newer move!
+        return;
+      }
+      return {
+        ...current,
+        version: nextVersion,
+        stateJson: JSON.stringify(params.nextState),
+        updatedAt: Date.now(),
+        updatedBy: params.actorUid,
+      };
+    },
+    { applyLocally: false }
+  );
 
   return { committed: result.committed, newVersion: nextVersion };
 }
 
 /**
- * Subscribes to live canonical match state updates in Firebase RTDB.
+ * Subscribes to live canonical match state updates in Firebase RTDB (or BroadcastChannel fallback).
  */
 export function subscribeOnlineMatch(
   roomCode: string,
@@ -448,7 +565,38 @@ export function subscribeOnlineMatch(
 ): () => void {
   const code = roomCode.toUpperCase();
   const db = getRealtimeDb();
-  if (!db) return () => {};
+  if (!db) {
+    let ch: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        ch = new BroadcastChannel(LOCAL_MP_CHANNEL);
+        ch.onmessage = (ev) => {
+          if (
+            ev.data?.type === 'match_update' &&
+            ev.data?.snapshot?.roomCode?.toUpperCase() === code
+          ) {
+            onSnapshot(ev.data.snapshot as OnlineMatchSnapshot);
+          }
+        };
+      }
+    } catch {
+      ch = null;
+    }
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === `${LOCAL_MATCH_PREFIX}${code}` && ev.newValue) {
+        try {
+          onSnapshot(JSON.parse(ev.newValue) as OnlineMatchSnapshot);
+        } catch {
+          // Ignore malformed
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      ch?.close();
+    };
+  }
 
   const unsub = onValue(ref(db, `rooms/${code}/match`), (snap) => {
     const parsed = parseMatchSnapshot(code, snap.val() as Record<string, unknown> | null);
@@ -544,9 +692,20 @@ export async function sendOnlineChat(
   roomCode: string,
   message: ChatMessage
 ): Promise<void> {
-  const db = getRealtimeDb();
-  if (!db) return;
   const code = roomCode.toUpperCase();
+  const db = getRealtimeDb();
+  if (!db) {
+    try {
+      const raw = localStorage.getItem(`${LOCAL_CHAT_PREFIX}${code}`);
+      const list: ChatMessage[] = raw ? JSON.parse(raw) : [];
+      const next = [...list.slice(-59), message];
+      localStorage.setItem(`${LOCAL_CHAT_PREFIX}${code}`, JSON.stringify(next));
+      postLocalMpMessage({ type: 'chat_update', roomCode: code, messages: next });
+    } catch {
+      // Ignore storage errors
+    }
+    return;
+  }
   await push(ref(db, `rooms/${code}/chat`), message);
 }
 
@@ -557,9 +716,41 @@ export function subscribeOnlineChat(
   roomCode: string,
   onMessages: (messages: ChatMessage[]) => void
 ): () => void {
-  const db = getRealtimeDb();
-  if (!db) return () => {};
   const code = roomCode.toUpperCase();
+  const db = getRealtimeDb();
+  if (!db) {
+    let ch: BroadcastChannel | null = null;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        ch = new BroadcastChannel(LOCAL_MP_CHANNEL);
+        ch.onmessage = (ev) => {
+          if (
+            ev.data?.type === 'chat_update' &&
+            ev.data?.roomCode?.toUpperCase() === code &&
+            Array.isArray(ev.data.messages)
+          ) {
+            onMessages(ev.data.messages as ChatMessage[]);
+          }
+        };
+      }
+    } catch {
+      ch = null;
+    }
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === `${LOCAL_CHAT_PREFIX}${code}` && ev.newValue) {
+        try {
+          onMessages(JSON.parse(ev.newValue) as ChatMessage[]);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      ch?.close();
+    };
+  }
   const unsub = onValue(ref(db, `rooms/${code}/chat`), (snap) => {
     const val = snap.val() as Record<string, ChatMessage> | null;
     if (!val) return;
@@ -570,14 +761,14 @@ export function subscribeOnlineChat(
 }
 
 /**
- * Checks if a room already exists in Firebase (for Lobby reconnect checks).
+ * Checks if a room already exists in Firebase or local multi-tab storage.
  */
 export async function fetchOnlineMatchSnapshot(
   roomCode: string
 ): Promise<OnlineMatchSnapshot | null> {
-  const db = getRealtimeDb();
-  if (!db) return null;
   const code = roomCode.toUpperCase();
+  const db = getRealtimeDb();
+  if (!db) return loadLocalMpMatch(code);
   try {
     const snap = await get(ref(db, `rooms/${code}/match`));
     return parseMatchSnapshot(code, snap.val() as Record<string, unknown> | null);

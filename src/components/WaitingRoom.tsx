@@ -183,32 +183,27 @@ export const WaitingRoom: React.FC<WaitingRoomProps> = ({
   // Subscribe to live Waiting Room updates (friends joining, drag-and-drop seat swaps, match start!)
   useEffect(() => {
     const unsub = subscribeOnlineWaitingRoom(roomCode, async (incoming) => {
-      setRoomState((prev) => {
-        if (incoming.updatedAt < prev.updatedAt) return prev;
-        return incoming;
-      });
+      // Never compare client Date.now() clocks across different devices — always trust incoming snapshot!
+      setRoomState(incoming);
 
       if (incoming.started && !startedTriggeredRef.current) {
         startedTriggeredRef.current = true;
-        if (onlineEnabled) {
-          // Fetch canonical started match from Firebase and enter at our exact seat!
-          const snap = await fetchOnlineMatchSnapshot(incoming.roomCode);
-          if (snap) {
-            const myIdx = snap.seatUids.findIndex((uid) => uid === selfPlayer.id);
-            onStartGame({
-              roomCode: incoming.roomCode,
-              gameMode: incoming.gameMode,
-              seatProfiles: snap.gameState.players.map((p) => ({
-                name: p.name,
-                avatar: p.avatar,
-                isHuman: p.isHuman,
-              })),
-              onlineSnapshot: snap,
-              mySeatIndex: myIdx >= 0 ? myIdx : 0,
-              isOnlineRoom: true,
-            });
-            return;
-          }
+        const snap = await fetchOnlineMatchSnapshot(incoming.roomCode);
+        if (snap) {
+          const myIdx = snap.seatUids.findIndex((uid) => uid === selfPlayer.id);
+          onStartGame({
+            roomCode: incoming.roomCode,
+            gameMode: incoming.gameMode,
+            seatProfiles: snap.gameState.players.map((p) => ({
+              name: p.name,
+              avatar: p.avatar,
+              isHuman: p.isHuman,
+            })),
+            onlineSnapshot: snap,
+            mySeatIndex: myIdx >= 0 ? myIdx : 0,
+            isOnlineRoom: true,
+          });
+          return;
         }
 
         const ordered = buildOrderedSeatProfiles(incoming.seats, selfPlayer.id);
@@ -222,7 +217,7 @@ export const WaitingRoom: React.FC<WaitingRoomProps> = ({
       }
     });
     return unsub;
-  }, [roomCode, selfPlayer.id, onlineEnabled, onStartGame]);
+  }, [roomCode, selfPlayer.id, onStartGame]);
 
   const swapSeats = useCallback(
     (fromIdx: number, toIdx: number) => {
@@ -479,44 +474,47 @@ export const WaitingRoom: React.FC<WaitingRoomProps> = ({
     startedTriggeredRef.current = true;
 
     try {
-      if (onlineEnabled) {
-        // Fill empty seats with bots while preserving EXACT canonical seats [0,1,2,3]!
-        const usedNames = new Set(
-          roomState.seats
-            .filter((s): s is WaitingSeatPlayer => s !== null)
-            .map((s) => s.name)
-        );
-        const availableBots = DEFAULT_BOT_POOL.filter((b) => !usedNames.has(b.name));
-        let botIdx = 0;
+      // Fill empty seats with bots while preserving EXACT canonical seats [0,1,2,3]!
+      const usedNames = new Set(
+        roomState.seats
+          .filter((s): s is WaitingSeatPlayer => s !== null)
+          .map((s) => s.name)
+      );
+      const availableBots = DEFAULT_BOT_POOL.filter((b) => !usedNames.has(b.name));
+      let botIdx = 0;
 
-        const filledSeats: WaitingSeatPlayer[] = roomState.seats.map((s, idx) => {
-          if (s) return s;
-          const bot = availableBots[botIdx++] ?? {
-            name: `Bot ${idx + 1}`,
-            avatar: '🤖',
-          };
-          return {
-            id: `bot-auto-${idx}`,
-            name: bot.name,
-            avatar: bot.avatar,
-            kind: 'bot',
-            ready: true,
-          };
-        });
+      const filledSeats: WaitingSeatPlayer[] = roomState.seats.map((s, idx) => {
+        if (s) return s;
+        const bot = availableBots[botIdx++] ?? {
+          name: `Bot ${idx + 1}`,
+          avatar: '🤖',
+        };
+        return {
+          id: `bot-auto-${idx}`,
+          name: bot.name,
+          avatar: bot.avatar,
+          kind: 'bot',
+          ready: true,
+        };
+      });
 
-        // Distinguish real remote human clients (UIDs starting with 'u_') from local bots / simulated friends
-        const seatKinds: ('human' | 'bot')[] = filledSeats.map((s) =>
-          s.id.startsWith('u_') || s.id === selfPlayer.id ? 'human' : 'bot'
-        );
-        const seatUids: (string | null)[] = filledSeats.map((s, idx) =>
-          seatKinds[idx] === 'human' ? s.id : null
-        );
-        const seatProfiles: SeatProfileInput[] = filledSeats.map((s, idx) => ({
-          name: s.name,
-          avatar: s.avatar,
-          isHuman: seatKinds[idx] === 'human',
-        }));
+      // Distinguish real remote/multi-tab human clients (UIDs starting with 'u_') from local bots / test friends
+      const seatKinds: ('human' | 'bot')[] = filledSeats.map((s) =>
+        s.id.startsWith('u_') || s.id === selfPlayer.id ? 'human' : 'bot'
+      );
+      const seatUids: (string | null)[] = filledSeats.map((s, idx) =>
+        seatKinds[idx] === 'human' ? s.id : null
+      );
+      const seatProfiles: SeatProfileInput[] = filledSeats.map((s, idx) => ({
+        name: s.name,
+        avatar: s.avatar,
+        isHuman: seatKinds[idx] === 'human',
+      }));
 
+      const humanCount = seatKinds.filter((k) => k === 'human').length;
+      const shouldSyncMultiplayer = onlineEnabled || humanCount > 1;
+
+      if (shouldSyncMultiplayer) {
         const nextSettings: GameSettings = {
           ...DEFAULT_SETTINGS,
           ...baseSettings,
@@ -557,7 +555,7 @@ export const WaitingRoom: React.FC<WaitingRoomProps> = ({
         return;
       }
 
-      // Local / Multi-tab mode
+      // Single human vs 3 bots
       const orderedProfiles = buildOrderedSeatProfiles(roomState.seats, selfPlayer.id);
       const startedState: WaitingRoomState = {
         ...roomState,
@@ -795,6 +793,19 @@ export const WaitingRoom: React.FC<WaitingRoomProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Local-Mode Info Banner when Firebase .env is not configured yet */}
+        {!onlineEnabled && (
+          <div className="wr-local-warning-bar">
+            <Laptop size={15} color="#fde68a" style={{ flexShrink: 0 }} />
+            <span>
+              <strong>Yerel Mod Aktif (Firebase bağlı değil):</strong> Aynı cihazda farklı
+              sekmeler arasında canlı oynayabilirsin. <strong>Farklı telefon/bilgisayardaki</strong>{' '}
+              arkadaşının odada görünmesi için <code>.env</code> (veya Vercel Environment Variables)
+              içine ücretsiz Firebase bilgilerini eklemelisin.
+            </span>
+          </div>
+        )}
 
         {/* Drag & Drop Instruction Strip */}
         <div className="wr-drag-hint-bar">

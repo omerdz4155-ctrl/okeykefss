@@ -250,8 +250,11 @@ export const App: React.FC = () => {
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         timestamp: getTimeStr(),
       };
-      if (isOnlineMatch && isOnlineMultiplayerEnabled()) {
+      if (isOnlineMatch) {
         sendOnlineChat(roomCode, fullMsg).catch(() => {});
+        if (!isOnlineMultiplayerEnabled()) {
+          setMessages((prev) => [...prev.slice(-48), fullMsg]);
+        }
         return;
       }
       setMessages((prev) => [...prev.slice(-48), fullMsg]);
@@ -275,7 +278,7 @@ export const App: React.FC = () => {
       if (myNextRack) {
         setLocalRack((prev) => reconcileLocalRack(prev, myNextRack));
       }
-      if (isOnlineMatch && isOnlineMultiplayerEnabled()) {
+      if (isOnlineMatch) {
         const expectedVer = matchVersionRef.current;
         matchVersionRef.current = expectedVer + 1;
         commitOnlineMatchState({
@@ -291,9 +294,9 @@ export const App: React.FC = () => {
     [isOnlineMatch, mySeatIndex, roomCode, selfSessionId]
   );
 
-  // Firebase Real-Time Match, Presence (`onDisconnect`), & Chat Subscriptions
+  // Real-Time Match, Presence (`onDisconnect`), & Chat Subscriptions (Firebase OR Local Multi-Tab!)
   useEffect(() => {
-    if (screen !== 'game' || !isOnlineMatch || !isOnlineMultiplayerEnabled()) {
+    if (screen !== 'game' || !isOnlineMatch) {
       return;
     }
 
@@ -764,93 +767,82 @@ export const App: React.FC = () => {
       return;
     }
 
-    // GUEST joining by room code:
-    // 1. If Firebase Online Multiplayer is active, join/reconnect via Firebase RTDB!
-    if (isOnlineMultiplayerEnabled()) {
-      setJoinLoading(true);
-      try {
-        const res = await joinOnlineRoomByCode({
-          roomCode: session.roomCode,
-          player: {
-            id: selfSessionId,
-            name: session.playerName,
-            avatar: session.playerAvatar,
-            kind: 'friend',
-            isHost: false,
-            ready: true,
-          },
-          fallbackGameMode: session.gameMode,
-        });
-
-        if (res.status === 'active_match' && res.matchSnapshot) {
-          enterOnlineMatchSnapshot(res.matchSnapshot, res.seatIndex ?? 0, {
-            name: session.playerName,
-            avatar: session.playerAvatar,
-          });
-          return;
-        }
-
-        if (res.status === 'waiting' && res.waitingRoom) {
-          setRoomCode(res.waitingRoom.roomCode);
-          setIsRoomHost(false);
-          setInitialWaitingRoom(res.waitingRoom);
-          setGameState((prev) => ({
-            ...prev,
-            settings: { ...prev.settings, gameMode: res.waitingRoom!.gameMode },
-          }));
-          setScreen('waiting');
-          return;
-        }
-
-        setExternalJoinError(
-          res.error ?? `#${session.roomCode} odasına katılınamadı.`
-        );
-      } finally {
-        setJoinLoading(false);
-      }
-      return;
-    }
-
-    // 2. Local / Multi-tab fallback: check if an active match exists locally for reconnect
-    const active = loadActiveMatch(session.roomCode);
-    if (active) {
-      const restored = setPlayerConnectionState(active.gameState, 'p-south', false);
-      setRoomCode(active.roomCode);
-      setMySeatIndex(0);
-      setIsOnlineMatch(false);
-      setGameState(restored);
-      setLocalRack(restored.players[0].rack);
-      setMessages([
-        ...active.messages,
-        {
-          id: `sys-rejoin-${Date.now()}`,
-          senderId: 'system',
-          senderName: 'Sistem',
-          senderAvatar: '🟢',
-          isSystem: true,
-          text: `${session.playerName} oda #${active.roomCode} maçına geri döndü ve koltuğunu devraldı!`,
-          timestamp: getTimeStr(),
+    // GUEST joining by room code (works uniformly in BOTH Firebase Online mode AND Local Multi-Tab mode!)
+    setJoinLoading(true);
+    try {
+      const res = await joinOnlineRoomByCode({
+        roomCode: session.roomCode,
+        player: {
+          id: selfSessionId,
+          name: session.playerName,
+          avatar: session.playerAvatar,
+          kind: 'friend',
+          isHost: false,
+          ready: true,
         },
-      ]);
-      setResumableMatch(null);
-      setScreen('game');
-      broadcastLiveMatchEvent({
-        type: 'player_reconnected',
-        roomCode: active.roomCode,
-        playerName: session.playerName,
+        fallbackGameMode: session.gameMode,
       });
-      showToast(`🟢 Oda #${active.roomCode} maçına geri döndün!`, 'info');
-      return;
-    }
 
-    setRoomCode(session.roomCode);
-    setIsRoomHost(false);
-    setInitialWaitingRoom(null);
-    setGameState((prev) => ({
-      ...prev,
-      settings: { ...prev.settings, gameMode: session.gameMode },
-    }));
-    setScreen('waiting');
+      if (res.status === 'active_match' && res.matchSnapshot) {
+        enterOnlineMatchSnapshot(res.matchSnapshot, res.seatIndex ?? 0, {
+          name: session.playerName,
+          avatar: session.playerAvatar,
+        });
+        return;
+      }
+
+      if (res.status === 'waiting' && res.waitingRoom) {
+        setRoomCode(res.waitingRoom.roomCode);
+        setIsRoomHost(false);
+        setInitialWaitingRoom(res.waitingRoom);
+        setGameState((prev) => ({
+          ...prev,
+          settings: { ...prev.settings, gameMode: res.waitingRoom!.gameMode },
+        }));
+        setScreen('waiting');
+        return;
+      }
+
+      // Local reconnect fallback if single-player match was paused in localStorage
+      if (!isOnlineMultiplayerEnabled()) {
+        const active = loadActiveMatch(session.roomCode);
+        if (active) {
+          const restored = setPlayerConnectionState(active.gameState, 'p-south', false);
+          setRoomCode(active.roomCode);
+          setMySeatIndex(0);
+          setIsOnlineMatch(false);
+          setGameState(restored);
+          setLocalRack(restored.players[0].rack);
+          setMessages([
+            ...active.messages,
+            {
+              id: `sys-rejoin-${Date.now()}`,
+              senderId: 'system',
+              senderName: 'Sistem',
+              senderAvatar: '🟢',
+              isSystem: true,
+              text: `${session.playerName} oda #${active.roomCode} maçına geri döndü ve koltuğunu devraldı!`,
+              timestamp: getTimeStr(),
+            },
+          ]);
+          setResumableMatch(null);
+          setScreen('game');
+          broadcastLiveMatchEvent({
+            type: 'player_reconnected',
+            roomCode: active.roomCode,
+            playerName: session.playerName,
+          });
+          showToast(`🟢 Oda #${active.roomCode} maçına geri döndün!`, 'info');
+          return;
+        }
+      }
+
+      setExternalJoinError(
+        res.error ?? `#${session.roomCode} odasına katılınamadı.`
+      );
+    } finally {
+      setJoinLoading(false);
+    }
   };
 
   const handleQuickPlayBots = (session: RoomSessionInfo) => {

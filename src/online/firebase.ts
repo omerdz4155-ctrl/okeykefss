@@ -53,14 +53,19 @@ export function getRealtimeDb(): Database | null {
   }
 }
 
-const CLIENT_UID_KEY = 'okey17_client_uid';
+const TAB_UID_KEY = 'okey17_tab_client_uid';
 
+/**
+ * Uses `sessionStorage` so:
+ * - Every separate browser tab gets its OWN distinct player UID (crucial when testing 2+ players on the same device!),
+ * - Refreshing the SAME tab preserves the exact same UID for seamless reconnect!
+ */
 export function getOrCreateClientUid(): string {
   try {
-    const existing = localStorage.getItem(CLIENT_UID_KEY);
+    const existing = sessionStorage.getItem(TAB_UID_KEY);
     if (existing && existing.length >= 8) return existing;
     const fresh = `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    localStorage.setItem(CLIENT_UID_KEY, fresh);
+    sessionStorage.setItem(TAB_UID_KEY, fresh);
     return fresh;
   } catch {
     return `u_${Math.random().toString(36).slice(2, 12)}`;

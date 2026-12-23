@@ -4335,6 +4335,27 @@ body,
   font-size: 13px;
 }
 
+.wr-local-warning-bar {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 13px;
+  border-radius: 13px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.38);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #fef3c7;
+}
+
+.wr-local-warning-bar code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.35);
+  color: #fde68a;
+  font-size: 11px;
+}
+
 @media (max-width: 920px) {
   .lobby-stage {
     grid-template-columns: 1fr;
