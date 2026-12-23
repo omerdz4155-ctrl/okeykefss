@@ -149,6 +149,39 @@ class SoundEngine {
     });
   }
 
+  /** Crisp, pleasant "Dınk!" bell chime when it becomes the player's turn */
+  playTurnDing() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Warm bell fundamental (A5 = 880 Hz)
+    const osc1 = ctx.createOscillator();
+    const gain1 = ctx.createGain();
+    osc1.type = 'sine';
+    osc1.frequency.setValueAtTime(880, now);
+    gain1.gain.setValueAtTime(0.001, now);
+    gain1.gain.linearRampToValueAtTime(0.18, now + 0.012);
+    gain1.gain.exponentialRampToValueAtTime(0.0008, now + 0.34);
+    osc1.connect(gain1);
+    gain1.connect(ctx.destination);
+    osc1.start(now);
+    osc1.stop(now + 0.36);
+
+    // Bright fifth harmonic (E6 = 1318.5 Hz) for authentic crisp "dınk" sparkle
+    const osc2 = ctx.createOscillator();
+    const gain2 = ctx.createGain();
+    osc2.type = 'triangle';
+    osc2.frequency.setValueAtTime(1318.5, now + 0.045);
+    gain2.gain.setValueAtTime(0.001, now + 0.045);
+    gain2.gain.linearRampToValueAtTime(0.11, now + 0.058);
+    gain2.gain.exponentialRampToValueAtTime(0.0008, now + 0.32);
+    osc2.connect(gain2);
+    gain2.connect(ctx.destination);
+    osc2.start(now + 0.045);
+    osc2.stop(now + 0.35);
+  }
+
   /** Subtle chat pop */
   playChatPing() {
     const ctx = this.ensureContext();

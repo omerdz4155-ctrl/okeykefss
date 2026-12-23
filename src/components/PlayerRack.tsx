@@ -6,6 +6,7 @@ import {
   Copy,
   Layers,
   ListOrdered,
+  MessageCircle,
   RotateCcw,
   Sparkles,
   Undo2,
@@ -30,6 +31,8 @@ interface PlayerRackProps {
   rackStyle: RackStylePreset;
   turnTimeLeftMs: number;
   turnTimeLimitMs: number;
+  selfChatBubble?: { id: string; text: string } | null;
+  turnAlertFlash?: boolean;
   selectedSlot: number | null;
   onSelectSlot: (slot: number | null) => void;
   onMoveTile: (fromSlot: number, toSlot: number, mode?: 'insert' | 'swap') => void;
@@ -39,6 +42,7 @@ interface PlayerRackProps {
   onRequestOpenPairs: (pairs: ValidatedMeld[]) => void;
   onQuickDropSingleMeld: (meld: ValidatedMeld) => void;
   onQuickLayoffSelected: (tileId: string, meldId: string) => void;
+  onLayoffPairToPlayer: (pair: ValidatedMeld, targetPlayerId: string) => void;
   onAutoLayoffAll: () => void;
   onDiscardSelected: (tileId: string) => void;
   onCancelTake: () => void;
@@ -68,6 +72,8 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
   rackStyle,
   turnTimeLeftMs,
   turnTimeLimitMs,
+  selfChatBubble,
+  turnAlertFlash,
   selectedSlot,
   onSelectSlot,
   onMoveTile,
@@ -77,6 +83,7 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
   onRequestOpenPairs,
   onQuickDropSingleMeld,
   onQuickLayoffSelected,
+  onLayoffPairToPlayer,
   onAutoLayoffAll,
   onDiscardSelected,
   onCancelTake,
@@ -282,7 +289,7 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
           onSelectSlot(null);
         } else if (cur.hoverDiscard && isPlayPhase) {
           onDiscardSelected(cur.tile.id);
-        } else if (cur.hoverMeldId && isPlayPhase && human.openedMode === 'melds') {
+        } else if (cur.hoverMeldId && isPlayPhase && human.openedMode !== 'none') {
           onQuickLayoffSelected(cur.tile.id, cur.hoverMeldId);
         }
         return;
@@ -482,11 +489,40 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
     () => Array.from(islekMap.values()).includes('okey_steal'),
     [islekMap]
   );
+  // BOTH 'melds' AND 'pairs' openers can lay off normal işlek tiles onto table runs/groups!
   const canAutoLayoffNow =
-    isPlayPhase && human.openedMode === 'melds' && autoLayoffCount > 0;
+    isPlayPhase && human.openedMode !== 'none' && autoLayoffCount > 0;
+
+  // If I opened normal ('melds') and another player opened pairs, I can lay off my arranged pairs onto them!
+  const otherPairOpeners = useMemo(() => {
+    if (human.openedMode !== 'melds') return [];
+    return gameState.players
+      .filter((p) => p.id !== human.id && p.openedMode === 'pairs')
+      .sort((a, b) => {
+        const aOpp = !(gameState.settings.gameMode === 'team' && a.teamId === human.teamId);
+        const bOpp = !(gameState.settings.gameMode === 'team' && b.teamId === human.teamId);
+        return Number(bOpp) - Number(aOpp);
+      });
+  }, [gameState.players, gameState.settings.gameMode, human.id, human.openedMode, human.teamId]);
+
+  const canLayoffPairNow =
+    isPlayPhase &&
+    human.openedMode === 'melds' &&
+    otherPairOpeners.length > 0 &&
+    analysis.validPairs.length > 0;
 
   return (
     <section className="rack-section" aria-label="Oyuncu Istakası">
+      {/* Floating Chat Speech Bubble above YOUR seat */}
+      {selfChatBubble && (
+        <div key={selfChatBubble.id} className="self-chat-bubble-wrap">
+          <div className="seat-chat-bubble is-self" role="status">
+            <MessageCircle size={12} style={{ flexShrink: 0, opacity: 0.9 }} />
+            <span>{selfChatBubble.text}</span>
+          </div>
+        </div>
+      )}
+
       {/* Reconnect Banner when Bot is temporarily covering your disconnected seat */}
       {human.botTakeover && (
         <div className="bot-takeover-banner">
@@ -510,7 +546,11 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
 
       {/* Turn Status & Live Gobek 17 Opening Progress Bar */}
       <div className="turn-banner-row">
-        <div className={`turn-prompt ${isHumanTurn ? 'your-turn' : ''}`}>
+        <div
+          className={`turn-prompt ${isHumanTurn ? 'your-turn' : ''} ${
+            turnAlertFlash ? 'turn-ding-flash' : ''
+          }`}
+        >
           <span>
             {gameState.turnPhase === 'round_over'
               ? '🏁 El sona erdi'
@@ -729,7 +769,7 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
             </button>
           )}
 
-          {human.openedMode !== 'melds' && (
+          {human.openedMode !== 'melds' ? (
             <button
               className={`rack-action-btn ${
                 canOpenPairsNow
@@ -756,7 +796,30 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
                   : `${analysis.validPairs.length}ç • ${formattedPairsScore}/${formattedThreshold}`}
               </span>
             </button>
-          )}
+          ) : otherPairOpeners.length > 0 ? (
+            <button
+              className={`rack-action-btn ${canLayoffPairNow ? 'pair-open' : ''}`}
+              disabled={!canLayoffPairNow}
+              onClick={() => {
+                if (canLayoffPairNow && otherPairOpeners[0]) {
+                  onLayoffPairToPlayer(analysis.validPairs[0], otherPairOpeners[0].id);
+                }
+              }}
+              title={
+                canLayoffPairNow
+                  ? `Istakandaki çifti ${otherPairOpeners[0].name} önüne işle!`
+                  : `${otherPairOpeners[0].name} çift açtı — ıstakanda yan yana bir çift dizip işleyebilirsin`
+              }
+            >
+              <Layers size={16} />
+              <span>Çift İşle</span>
+              <span className="rack-btn-sub">
+                {canLayoffPairNow
+                  ? `→ ${otherPairOpeners[0].name}`
+                  : 'Çift Diz'}
+              </span>
+            </button>
+          ) : null}
 
           {gameState.tookFromDiscard && isPlayPhase && human.openedMode === 'none' ? (
             <button
@@ -784,8 +847,6 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
                   ? `Istakadaki ${autoLayoffCount} işlek taşı masadaki uygun perlere otomatik olarak işle!`
                   : human.openedMode === 'none'
                   ? 'İşlek taşları otomatik eklemek için önce elini açmalısın'
-                  : human.openedMode === 'pairs'
-                  ? 'Çift açan oyuncu seri/perlere taş işleyemez'
                   : 'Şu an masaya otomatik işlenebilecek işlek taş yok'
               }
             >
@@ -804,8 +865,6 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
                   ? `${autoLayoffCount} taş otomatik`
                   : human.openedMode === 'none'
                   ? 'Önce El Aç'
-                  : human.openedMode === 'pairs'
-                  ? 'Çifte İşlenmez'
                   : 'İşlek Yok'}
               </span>
             </button>

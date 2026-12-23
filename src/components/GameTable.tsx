@@ -1,7 +1,8 @@
-import React from 'react';
-import { Clock, Sparkles } from 'lucide-react';
+import React, { useMemo } from 'react';
+import { Clock, MessageCircle, Sparkles } from 'lucide-react';
 import { getRackTiles } from '../engine/gameState';
 import {
+  analyzeRackGroups,
   formatOpeningValue,
   tryDualGroupOkeySteal,
   tryLayoffTile,
@@ -11,11 +12,17 @@ import { RackStylePreset } from '../themes/presets';
 import { OkeyTile } from './OkeyTile';
 import { OpeningTray } from './OpeningTray';
 
+export interface FloatingChatBubble {
+  id: string;
+  text: string;
+}
+
 interface GameTableProps {
   gameState: GameState;
   rackStyle: RackStylePreset;
   turnTimeLeftMs: number;
   turnTimeLimitMs: number;
+  chatBubbles: Record<string, FloatingChatBubble>;
   selectedTile: Tile | null;
   draggingTile: Tile | null;
   hoverDropDiscard: boolean;
@@ -28,6 +35,7 @@ interface GameTableProps {
   onDrawFromDiscard: () => void;
   onDiscardTile: (tileId: string) => void;
   onLayoffTile: (tileId: string, meldId: string) => void;
+  onLayoffPairToPlayer: (pair: ValidatedMeld, targetPlayerId: string) => void;
   onConfirmOpeningTray: (selected: ValidatedMeld[]) => void;
   onCloseOpeningTray: () => void;
 }
@@ -38,13 +46,21 @@ const OpponentCard: React.FC<{
   isPartner: boolean;
   turnTimeLeftMs: number;
   turnTimeLimitMs: number;
-}> = ({ player, isActive, isPartner, turnTimeLeftMs, turnTimeLimitMs }) => {
+  chatBubble?: FloatingChatBubble;
+}> = ({ player, isActive, isPartner, turnTimeLeftMs, turnTimeLimitMs, chatBubble }) => {
   const secs = Math.ceil(turnTimeLeftMs / 1000);
   const pct = Math.max(0, Math.min(100, (turnTimeLeftMs / turnTimeLimitMs) * 100));
   const timerUrgency = secs <= 5 ? 'critical' : secs <= 10 ? 'warn' : 'normal';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5 }}>
+    <div className="opponent-seat-stack">
+      {chatBubble && (
+        <div key={chatBubble.id} className="seat-chat-bubble" role="status">
+          <MessageCircle size={11} style={{ flexShrink: 0, opacity: 0.85 }} />
+          <span>{chatBubble.text}</span>
+        </div>
+      )}
+
       <div
         className={`player-card ${isActive ? 'active-turn' : ''} ${
           isPartner ? 'partner-card' : ''
@@ -89,6 +105,7 @@ export const GameTable: React.FC<GameTableProps> = ({
   rackStyle,
   turnTimeLeftMs,
   turnTimeLimitMs,
+  chatBubbles,
   selectedTile,
   draggingTile,
   hoverDropDiscard,
@@ -98,6 +115,7 @@ export const GameTable: React.FC<GameTableProps> = ({
   onDrawFromDiscard,
   onDiscardTile,
   onLayoffTile,
+  onLayoffPairToPlayer,
   onConfirmOpeningTray,
   onCloseOpeningTray,
 }) => {
@@ -120,8 +138,27 @@ export const GameTable: React.FC<GameTableProps> = ({
     gameState.discards.north[gameState.discards.north.length - 1] ?? null;
 
   const activeTileForLayoff = draggingTile ?? selectedTile;
+  // BOTH 'melds' AND 'pairs' openers can lay off normal tiles onto opened runs/groups!
   const canCheckLayoff =
-    canHumanPlay && human.openedMode === 'melds' && activeTileForLayoff !== null;
+    canHumanPlay && human.openedMode !== 'none' && activeTileForLayoff !== null;
+
+  // Normal ('melds') openers can ALSO lay off a valid pair from their rack onto any player who opened pairs!
+  const humanArrangedPairs = useMemo(() => {
+    if (!canHumanPlay || human.openedMode !== 'melds') return [];
+    return analyzeRackGroups(human.rack, gameState.okeyConfig).validPairs;
+  }, [canHumanPlay, human.openedMode, human.rack, gameState.okeyConfig]);
+
+  // Pick pair matching selectedTile if any, otherwise first arranged pair on rack
+  const activePairForLayoff = useMemo(() => {
+    if (humanArrangedPairs.length === 0) return null;
+    if (selectedTile) {
+      const matching = humanArrangedPairs.find((p) =>
+        p.tiles.some((mt) => mt.tile.id === selectedTile.id)
+      );
+      if (matching) return matching;
+    }
+    return humanArrangedPairs[0];
+  }, [humanArrangedPairs, selectedTile]);
 
   // Group opened melds by their owner so every player's opened melds appear directly IN FRONT of them!
   const meldsByOwner = {
@@ -162,10 +199,22 @@ export const GameTable: React.FC<GameTableProps> = ({
       !isOpponentRunCapped && canCheckLayoff && activeTileForLayoff
         ? tryLayoffTile(activeTileForLayoff, meld, gameState.okeyConfig)
         : null;
-    const canInteract = isDualSteal || Boolean(layoffPreview);
+
+    // Can a normal-opened player ('melds') lay off a valid pair onto this pair-opener?
+    const canPairLayoffHere =
+      canHumanPlay &&
+      human.openedMode === 'melds' &&
+      meld.type === 'pair' &&
+      meld.ownerId !== human.id &&
+      meldOwner?.openedMode === 'pairs' &&
+      activePairForLayoff !== null;
+
+    const canInteract = isDualSteal || Boolean(layoffPreview) || canPairLayoffHere;
     const isSwap = isDualSteal || Boolean(layoffPreview?.swappedOkey);
     const isHovered = hoverDropMeldId === meld.id && canInteract;
-    const penaltyHint = isDualSteal
+    const penaltyHint = canPairLayoffHere && activePairForLayoff
+      ? activePairForLayoff.rawSum * 10
+      : isDualSteal
       ? dualStealPreview!.laidValueSum * 10
       : layoffPreview
       ? layoffPreview.laidValue * 10
@@ -183,12 +232,18 @@ export const GameTable: React.FC<GameTableProps> = ({
             : ''
         } ${isHovered ? 'layoff-hovered' : ''}`}
         onClick={() => {
-          if (canInteract && selectedTile) {
+          if (canPairLayoffHere && activePairForLayoff && meldOwner) {
+            onLayoffPairToPlayer(activePairForLayoff, meldOwner.id);
+          } else if (canInteract && selectedTile) {
             onLayoffTile(selectedTile.id, meld.id);
           }
         }}
         title={
-          isDualSteal
+          canPairLayoffHere && meldOwner
+            ? `Tıkla: Çiftini ${meldOwner.name} önüne işle!${
+                isOpponentMeld ? ` (${meldOwner.name} +${penaltyHint} ceza)` : ' (Ortak · 0 ceza)'
+              }`
+            : isDualSteal
             ? `2 eksik rengi aynı anda işleyip OKEY al!${isOpponentMeld ? ` (Rakibe +${penaltyHint} ceza)` : ''}`
             : layoffPreview
             ? isSwap
@@ -202,7 +257,11 @@ export const GameTable: React.FC<GameTableProps> = ({
         {canInteract && (
           <span className={`layoff-float-pill ${isSwap ? 'swap' : ''}`}>
             <Sparkles size={10} />
-            {isDualSteal
+            {canPairLayoffHere
+              ? isOpponentMeld
+                ? `+ÇİFT İŞLE (+${penaltyHint})`
+                : '+ÇİFT İŞLE'
+              : isDualSteal
               ? 'OKEY AL (2 Taş)'
               : isSwap
               ? 'OKEY AL!'
@@ -238,6 +297,7 @@ export const GameTable: React.FC<GameTableProps> = ({
           isPartner={gameState.settings.gameMode === 'team'}
           turnTimeLeftMs={turnTimeLeftMs}
           turnTimeLimitMs={turnTimeLimitMs}
+          chatBubble={chatBubbles[north.id]}
         />
       </div>
 
@@ -249,6 +309,7 @@ export const GameTable: React.FC<GameTableProps> = ({
           isPartner={false}
           turnTimeLeftMs={turnTimeLeftMs}
           turnTimeLimitMs={turnTimeLimitMs}
+          chatBubble={chatBubbles[west.id]}
         />
       </div>
 
@@ -452,6 +513,7 @@ export const GameTable: React.FC<GameTableProps> = ({
           isPartner={false}
           turnTimeLeftMs={turnTimeLeftMs}
           turnTimeLimitMs={turnTimeLimitMs}
+          chatBubble={chatBubbles[east.id]}
         />
       </div>
     </div>

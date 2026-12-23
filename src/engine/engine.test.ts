@@ -8,6 +8,7 @@ import {
   discardTile,
   drawFromDiscard,
   getRackTiles,
+  layoffPairToPlayer,
   layoffTileToMeld,
   moveRackTile,
   openMelds,
@@ -1302,5 +1303,93 @@ describe('17 Açar (Göbek 17) Okey Engine', () => {
     swappedLocal[1] = tmp;
     const synced = applyLocalRackToCanonical(canonical, 1, swappedLocal);
     expect(synced.players[1].rack[0]?.id).toBe(canonical.players[1].rack[1]?.id);
+  });
+
+  it('allows pair openers to do normal layoffs onto runs/groups, forbids pair-opener pair-layoffs, and lets normal openers lay off pairs onto pair-openers with sum*10 opponent penalty (0 for partner)', () => {
+    const cfg = buildOkeyConfig(makeTile('yellow', 1)); // Okey = Yellow 2
+    const oppRun: TableMeld = {
+      ...validateMeld([makeTile('blue', 1), makeTile('blue', 2), makeTile('blue', 3)], cfg, ['run'])!,
+      id: 'tm-blue-run',
+      ownerId: 'p-east', // Opponent Ece
+    };
+
+    // 1. Pair opener CAN lay off normal tile (Blue 4) onto opponent run (+40 penalty to Ece),
+    //    but CANNOT lay off a pair onto another pair-opener ("çift açınca normal işleme yapılır ama çift işleme yapılmaz")!
+    let sPairOpener = startNewRound({ starterIndex: 0, settings: { ...DEFAULT_SETTINGS, gameMode: 'team' } });
+    const blue4 = makeTile('blue', 4);
+    const red7a = makeTile('red', 7, 0);
+    const red7b = makeTile('red', 7, 1);
+    const r0: (Tile | null)[] = Array(RACK_SIZE).fill(null);
+    r0[0] = blue4;
+    r0[1] = red7a;
+    r0[2] = red7b;
+    r0[3] = makeTile('black', 2);
+    sPairOpener = {
+      ...sPairOpener,
+      okeyConfig: cfg,
+      turnPhase: 'play',
+      tableMelds: [oppRun],
+      players: sPairOpener.players.map((p, i) =>
+        i === 0
+          ? { ...p, openedMode: 'pairs', rack: r0 }
+          : i === 1
+          ? { ...p, openedMode: 'pairs' }
+          : p
+      ),
+    };
+
+    const normalFromPairs = layoffTileToMeld(sPairOpener, blue4.id, oppRun.id);
+    expect(normalFromPairs.error).toBeUndefined();
+    expect(normalFromPairs.opponentPenalized).toEqual({ playerName: 'Ece', amount: 40 });
+
+    const red7Pair = validateMeld([red7a, red7b], cfg, ['pair'])!;
+    const forbiddenPairLayoff = layoffPairToPlayer(normalFromPairs.state, red7Pair, 'p-east');
+    expect(forbiddenPairLayoff.error).toBeTruthy();
+
+    // 2. Normal opener (openedMode === 'melds') CAN lay off a pair onto an OPPONENT pair-opener -> (10+10)*10 = +200 penalty!
+    //    AND can lay off a pair onto a PARTNER pair-opener -> 0 penalty!
+    let sNormalOpener = startNewRound({ starterIndex: 0, settings: { ...DEFAULT_SETTINGS, gameMode: 'team' } });
+    const b10a = makeTile('blue', 10, 0);
+    const b10b = makeTile('blue', 10, 1);
+    const k8a = makeTile('black', 8, 0);
+    const k8b = makeTile('black', 8, 1);
+    const rNorm: (Tile | null)[] = Array(RACK_SIZE).fill(null);
+    rNorm[0] = b10a;
+    rNorm[1] = b10b;
+    rNorm[2] = k8a;
+    rNorm[3] = k8b;
+    rNorm[4] = makeTile('red', 3);
+    sNormalOpener = {
+      ...sNormalOpener,
+      okeyConfig: cfg,
+      turnPhase: 'play',
+      players: sNormalOpener.players.map((p, i) =>
+        i === 0
+          ? { ...p, openedMode: 'melds', rack: rNorm }
+          : i === 1
+          ? { ...p, openedMode: 'pairs' } // Ece (opponent teamB) opened pairs
+          : i === 2
+          ? { ...p, openedMode: 'pairs' } // Kerem (partner teamA) opened pairs
+          : p
+      ),
+    };
+
+    const oppPairRes = layoffPairToPlayer(
+      sNormalOpener,
+      validateMeld([b10a, b10b], cfg, ['pair'])!,
+      'p-east'
+    );
+    expect(oppPairRes.error).toBeUndefined();
+    expect(oppPairRes.opponentPenalized).toEqual({ playerName: 'Ece', amount: 200 }); // (10 + 10) * 10 = 200!
+    expect(oppPairRes.state.players[1].totalPenalty).toBe(200);
+
+    const partnerPairRes = layoffPairToPlayer(
+      oppPairRes.state,
+      validateMeld([k8a, k8b], cfg, ['pair'])!,
+      'p-north'
+    );
+    expect(partnerPairRes.error).toBeUndefined();
+    expect(partnerPairRes.opponentPenalized).toBeUndefined();
+    expect(partnerPairRes.state.players[2].totalPenalty).toBe(0); // Partner = 0 penalty!
   });
 });

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { soundEngine } from './audio/soundEngine';
 import { ChatPanel } from './components/ChatPanel';
 import { CustomizationDrawer } from './components/CustomizationDrawer';
-import { GameTable } from './components/GameTable';
+import { FloatingChatBubble, GameTable } from './components/GameTable';
 import {
   generateRoomCode,
   LobbyScreen,
@@ -23,6 +23,7 @@ import {
   discardTile,
   drawFromDeck,
   drawFromDiscard,
+  layoffPairToPlayer,
   layoffTileToMeld,
   moveRackTile,
   openMelds,
@@ -157,6 +158,15 @@ export const App: React.FC = () => {
   } | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
+  // Floating chat speech bubbles displayed above each player's seat
+  const [chatBubbles, setChatBubbles] = useState<Record<string, FloatingChatBubble>>({});
+  const chatBubbleTimersRef = useRef<Record<string, number>>({});
+  const seenChatIdsRef = useRef<Set<string>>(new Set(['sys-welcome']));
+
+  // Turn arrival "Dınk!" flash state
+  const [turnAlertFlash, setTurnAlertFlash] = useState(false);
+  const prevTurnKeyRef = useRef<string | null>(null);
+
   // 30-second turn timer for active player
   const [turnTimeLeftMs, setTurnTimeLeftMs] = useState<number>(TURN_TIME_LIMIT_MS);
   const gameStateRef = useRef<GameState>(gameState);
@@ -230,18 +240,89 @@ export const App: React.FC = () => {
     soundEngine.enabled = gameState.settings.soundEnabled;
   }, [gameState.settings.soundEnabled]);
 
+  const showToast = useCallback((text: string, kind: 'error' | 'info' = 'info') => {
+    setToast({ text, kind });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
+  }, []);
+
+  // Display floating speech bubbles directly above the sender's seat whenever a new chat message arrives!
+  useEffect(() => {
+    if (screen !== 'game') return;
+    for (const msg of messages) {
+      if (seenChatIdsRef.current.has(msg.id)) continue;
+      seenChatIdsRef.current.add(msg.id);
+      if (msg.isSystem) continue;
+
+      const matchedPlayer =
+        gameStateRef.current.players.find((p) => p.id === msg.senderId) ??
+        gameStateRef.current.players.find(
+          (p) => p.name.trim().toLowerCase() === msg.senderName.trim().toLowerCase()
+        );
+      if (!matchedPlayer) continue;
+
+      const pid = matchedPlayer.id;
+      setChatBubbles((prev) => ({
+        ...prev,
+        [pid]: { id: msg.id, text: msg.text },
+      }));
+
+      if (chatBubbleTimersRef.current[pid]) {
+        window.clearTimeout(chatBubbleTimersRef.current[pid]);
+      }
+      chatBubbleTimersRef.current[pid] = window.setTimeout(() => {
+        setChatBubbles((prev) => {
+          if (prev[pid]?.id !== msg.id) return prev;
+          const next = { ...prev };
+          delete next[pid];
+          return next;
+        });
+      }, 4600);
+    }
+  }, [messages, screen]);
+
+  // Play crisp "Dınk!" chime & show notification whenever the turn arrives at YOUR seat!
+  useEffect(() => {
+    if (screen !== 'game') {
+      prevTurnKeyRef.current = null;
+      return;
+    }
+    if (viewGameState.turnPhase === 'round_over') return;
+
+    const turnKey = `${viewGameState.roundNumber}:${gameState.currentPlayerIndex}`;
+    if (prevTurnKeyRef.current === turnKey) return;
+    prevTurnKeyRef.current = turnKey;
+
+    const isMyManualTurn =
+      viewGameState.currentPlayerIndex === 0 && !viewGameState.players[0]?.botTakeover;
+    if (!isMyManualTurn) return;
+
+    soundEngine.playTurnDing();
+    setTurnAlertFlash(true);
+    const flashTimer = window.setTimeout(() => setTurnAlertFlash(false), 1600);
+    showToast(
+      viewGameState.turnPhase === 'draw'
+        ? '🔔 Sıra sende! Desteden çek veya yandan taş al.'
+        : '🔔 Sıra sende! İlk hamle senin — taş diz, aç veya at.',
+      'info'
+    );
+    return () => window.clearTimeout(flashTimer);
+  }, [
+    screen,
+    viewGameState.roundNumber,
+    viewGameState.currentPlayerIndex,
+    viewGameState.turnPhase,
+    viewGameState.players,
+    gameState.currentPlayerIndex,
+    showToast,
+  ]);
+
   // Keep localRack cleanly reconciled whenever canonical state changes (e.g. new round, draw, remote sync)
   useEffect(() => {
     const serverRack = gameState.players[mySeatIndex]?.rack;
     if (!serverRack) return;
     setLocalRack((prev) => reconcileLocalRack(prev, serverRack));
   }, [gameState, mySeatIndex]);
-
-  const showToast = useCallback((text: string, kind: 'error' | 'info' = 'info') => {
-    setToast({ text, kind });
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3400);
-  }, []);
 
   const pushChat = useCallback(
     (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => {
@@ -1267,6 +1348,35 @@ export const App: React.FC = () => {
     [getCanonicalSynced, mySeatIndex, commitCanonicalState, showToast]
   );
 
+  const handleLayoffPairToPlayer = useCallback(
+    (pair: ValidatedMeld, targetPlayerId: string) => {
+      const synced = getCanonicalSynced();
+      if (synced.currentPlayerIndex !== mySeatIndex) return;
+      const res = layoffPairToPlayer(synced, pair, targetPlayerId);
+      if (res.error) {
+        showToast(res.error, 'error');
+        return;
+      }
+      soundEngine.playMeldOpen();
+      setSelectedSlot(null);
+      setOpeningTray(null);
+      setDragFeedback({ tile: null, hoverDiscard: false, hoverMeldId: null });
+      commitCanonicalState(res.state);
+      if (res.event === 'round_over') {
+        soundEngine.playRoundWin(true);
+        showToast('🎉 Çift işleyip eli bitirdin!', 'info');
+      } else if (res.opponentPenalized) {
+        showToast(
+          `Çift işlendi! ${res.opponentPenalized.playerName} +${res.opponentPenalized.amount} ceza yedi!`,
+          'info'
+        );
+      } else {
+        showToast('Ortağına çift işledin (0 ceza)!', 'info');
+      }
+    },
+    [getCanonicalSynced, mySeatIndex, commitCanonicalState, showToast]
+  );
+
   const handleAutoLayoffAll = useCallback(() => {
     const synced = getCanonicalSynced();
     if (synced.currentPlayerIndex !== mySeatIndex) return;
@@ -1562,6 +1672,7 @@ export const App: React.FC = () => {
               rackStyle={rackStyle}
               turnTimeLeftMs={turnTimeLeftMs}
               turnTimeLimitMs={TURN_TIME_LIMIT_MS}
+              chatBubbles={chatBubbles}
               selectedTile={selectedTile}
               draggingTile={dragFeedback.tile}
               hoverDropDiscard={dragFeedback.hoverDiscard}
@@ -1571,6 +1682,7 @@ export const App: React.FC = () => {
               onDrawFromDiscard={handleDrawFromDiscard}
               onDiscardTile={handleDiscardTile}
               onLayoffTile={handleLayoffTile}
+              onLayoffPairToPlayer={handleLayoffPairToPlayer}
               onConfirmOpeningTray={handleConfirmOpeningTray}
               onCloseOpeningTray={() => setOpeningTray(null)}
             />
@@ -1580,6 +1692,8 @@ export const App: React.FC = () => {
               rackStyle={rackStyle}
               turnTimeLeftMs={turnTimeLeftMs}
               turnTimeLimitMs={TURN_TIME_LIMIT_MS}
+              selfChatBubble={chatBubbles[myPlayerId] ?? null}
+              turnAlertFlash={turnAlertFlash}
               selectedSlot={selectedSlot}
               onSelectSlot={setSelectedSlot}
               onMoveTile={handleMoveTile}
@@ -1589,6 +1703,7 @@ export const App: React.FC = () => {
               onRequestOpenPairs={handleRequestOpenPairs}
               onQuickDropSingleMeld={(meld) => executeOpenMelds([meld])}
               onQuickLayoffSelected={handleLayoffTile}
+              onLayoffPairToPlayer={handleLayoffPairToPlayer}
               onAutoLayoffAll={handleAutoLayoffAll}
               onDiscardSelected={handleDiscardTile}
               onCancelTake={handleCancelTake}

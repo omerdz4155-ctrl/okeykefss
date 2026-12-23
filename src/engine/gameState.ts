@@ -1117,13 +1117,10 @@ export function stealGroupOkeyWithBothColors(
     return { state, error: 'Taş işlemek için sıranızın gelip taş çekmiş olmanız gerekir.' };
   }
   const player = state.players[state.currentPlayerIndex];
-  if (player.openedMode !== 'melds') {
+  if (player.openedMode === 'none') {
     return {
       state,
-      error:
-        player.openedMode === 'pairs'
-          ? 'Çift açan oyuncu seri/perlere taş işleyemez.'
-          : 'Yerden Okey almak için önce elinizi açmalısınız.',
+      error: 'Yerden Okey almak için önce elinizi açmalısınız.',
     };
   }
 
@@ -1274,13 +1271,10 @@ export function layoffTileToMeld(
     return { state, error: 'Taş işlemek için sıranızın gelip taş çekmiş olmanız gerekir.' };
   }
   const player = state.players[state.currentPlayerIndex];
-  if (player.openedMode !== 'melds') {
+  if (player.openedMode === 'none') {
     return {
       state,
-      error:
-        player.openedMode === 'pairs'
-          ? 'Çift açan oyuncu seri/perlere taş işleyemez.'
-          : 'Taş işlemek için önce elinizi açmalısınız.',
+      error: 'Taş işlemek için önce elinizi açmalısınız.',
     };
   }
 
@@ -1675,17 +1669,14 @@ export function autoLayoffAllPlayableTiles(state: GameState): AutoLayoffResult {
     };
   }
   const initialPlayer = state.players[state.currentPlayerIndex];
-  if (initialPlayer.openedMode !== 'melds') {
+  if (initialPlayer.openedMode === 'none') {
     return {
       state,
       laidCount: 0,
       okeysStolen: 0,
       totalOpponentPenalty: 0,
       laidLabels: [],
-      error:
-        initialPlayer.openedMode === 'pairs'
-          ? 'Çift açan oyuncu seri/perlere taş işleyemez.'
-          : 'İşlek taş eklemek için önce elinizi açmalısınız.',
+      error: 'İşlek taş eklemek için önce elinizi açmalısınız.',
     };
   }
 
@@ -1822,6 +1813,171 @@ export function autoLayoffAllPlayableTiles(state: GameState): AutoLayoffResult {
         : okeysStolen > 0
         ? 'okey_swap'
         : 'layoff',
+  };
+}
+
+/**
+ * Lays off a valid PAIR (2 matching tiles) from a normal-opened player (`openedMode === 'melds'`)
+ * onto another player who opened with pairs (`targetPlayer.openedMode === 'pairs'`).
+ * Rules:
+ * - Pair openers (`openedMode === 'pairs'`) CANNOT lay off pairs onto others ("çift açınca normal işleme yapılır ama çift işleme yapılmaz").
+ * - If target is on the opposing team (not your partner in Eşli), target pays (tile1 + tile2) * 10 penalty!
+ * - If target is your partner in Eşli mode, penalty is 0!
+ */
+export function layoffPairToPlayer(
+  state: GameState,
+  pairCandidate: ValidatedMeld,
+  targetPlayerId: string
+): ActionResult {
+  if (state.turnPhase !== 'play') {
+    return { state, error: 'Çift işlemek için sıranızın gelip taş çekmiş olmanız gerekir.' };
+  }
+  const player = state.players[state.currentPlayerIndex];
+  if (player.openedMode === 'none') {
+    return { state, error: 'Çift işlemek için önce elinizi açmalısınız.' };
+  }
+  if (player.openedMode === 'pairs') {
+    return {
+      state,
+      error:
+        'Çift açan oyuncu başka oyuncuya çift işleyemez (serilere normal taş işleyebilir veya kendi önüne Çift İndir yapabilir)!',
+    };
+  }
+
+  const targetPlayer = state.players.find((p) => p.id === targetPlayerId);
+  if (!targetPlayer || targetPlayer.id === player.id) {
+    return { state, error: 'Geçerli bir hedef oyuncu bulunamadı.' };
+  }
+  if (targetPlayer.openedMode !== 'pairs') {
+    return {
+      state,
+      error: `${targetPlayer.name} çift açmadığı için ona çift işleyemezsiniz.`,
+    };
+  }
+
+  const rawTiles = pairCandidate.tiles.map((mt) => mt.tile);
+  if (rawTiles.length !== 2) {
+    return { state, error: 'Çift işlemek için 2 taşlık geçerli bir çift gerekir.' };
+  }
+
+  const rackIds = new Set(getRackTiles(player.rack).map((t) => t.id));
+  if (!rackIds.has(rawTiles[0].id) || !rackIds.has(rawTiles[1].id) || rawTiles[0].id === rawTiles[1].id) {
+    return { state, error: 'Seçilen çift taşları ıstakada bulunamadı.' };
+  }
+
+  const reval = validateMeld(rawTiles, state.okeyConfig, ['pair'], false);
+  if (!reval) {
+    return { state, error: 'Seçilen taşlar geçerli bir çift oluşturmuyor.' };
+  }
+
+  const usedIds = new Set([rawTiles[0].id, rawTiles[1].id]);
+  const nextRack = player.rack.map((t) => (t && usedIds.has(t.id) ? null : t));
+
+  const newPairMeld: TableMeld = {
+    ...reval,
+    id: `pair-layoff-${state.roundNumber}-${state.tableMelds.length + 1}-${Date.now()}`,
+    ownerId: targetPlayer.id,
+  };
+
+  const isOpponent =
+    !(state.settings.gameMode === 'team' && targetPlayer.teamId === player.teamId);
+  // Sum of both tiles * 10 (e.g. 10 + 10 = 20 -> 200 penalty onto opposing pair-opener; 0 for partner!)
+  const pairPenalty = isOpponent ? reval.rawSum * 10 : 0;
+
+  const usedSideTile = Boolean(
+    state.tookFromDiscard && usedIds.has(state.tookFromDiscard.tileId)
+  );
+  const sideThrower =
+    usedSideTile && state.tookFromDiscard && !state.tookFromDiscard.throwerPenalized
+      ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
+      : undefined;
+  const sideThrowerPenalty =
+    usedSideTile && state.tookFromDiscard && sideThrower
+      ? state.tookFromDiscard.tileValue * 10
+      : 0;
+
+  const extraEvents: PenaltyEvent[] = [];
+  if (isOpponent && pairPenalty > 0) {
+    extraEvents.push({
+      id: `pen-pair-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      roundNumber: state.roundNumber,
+      playerId: targetPlayer.id,
+      playerName: targetPlayer.name,
+      reason: `Çift İşleme Cezası (${formatTileShort(rawTiles[0], state.okeyConfig)} + ${formatTileShort(rawTiles[1], state.okeyConfig)})`,
+      okeyColor: state.okeyConfig.okeyColor,
+      okeyLabel: state.okeyConfig.colorLabel,
+      amount: pairPenalty,
+    });
+  }
+  if (sideThrowerPenalty > 0 && sideThrower && state.tookFromDiscard) {
+    extraEvents.push({
+      id: `pen-side-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      roundNumber: state.roundNumber,
+      playerId: sideThrower.id,
+      playerName: sideThrower.name,
+      reason: `Yandan Taş Verme (${state.tookFromDiscard.tileLabel})`,
+      okeyColor: state.okeyConfig.okeyColor,
+      okeyLabel: state.okeyConfig.colorLabel,
+      amount: sideThrowerPenalty,
+    });
+  }
+
+  const updatedPlayers = state.players.map((p, idx) => {
+    if (idx === state.currentPlayerIndex) {
+      return {
+        ...p,
+        rack: nextRack,
+        lastActionText: `${targetPlayer.name} önüne çift işledi`,
+      };
+    }
+    let delta = 0;
+    if (isOpponent && p.id === targetPlayer.id) delta += pairPenalty;
+    if (sideThrowerPenalty > 0 && sideThrower && p.id === sideThrower.id) {
+      delta += sideThrowerPenalty;
+    }
+    if (delta > 0) {
+      return {
+        ...p,
+        midRoundPenalty: p.midRoundPenalty + delta,
+        totalPenalty: p.totalPenalty + delta,
+      };
+    }
+    return p;
+  });
+
+  let nextState: GameState = {
+    ...state,
+    players: updatedPlayers,
+    tableMelds: [...state.tableMelds, newPairMeld],
+    penaltyEvents: [...state.penaltyEvents, ...extraEvents],
+    tookFromDiscard: usedSideTile ? null : state.tookFromDiscard,
+    actionLog: [
+      ...state.actionLog.slice(-18),
+      `${player.name}, ${targetPlayer.name} önüne çift işledi (${formatTileShort(rawTiles[0], state.okeyConfig)} + ${formatTileShort(rawTiles[1], state.okeyConfig)})${
+        isOpponent && pairPenalty > 0 ? ` — ${targetPlayer.name} +${pairPenalty} ceza!` : ' (Ortak · 0 ceza)'
+      }`,
+    ],
+  };
+
+  if (getRackTiles(nextRack).length === 0) {
+    nextState = finalizeRound(nextState, player.id, false, false);
+    return {
+      state: nextState,
+      event: 'round_over',
+      opponentPenalized:
+        isOpponent && pairPenalty > 0
+          ? { playerName: targetPlayer.name, amount: pairPenalty }
+          : undefined,
+    };
+  }
+
+  return {
+    state: nextState,
+    event: 'layoff',
+    opponentPenalized:
+      isOpponent && pairPenalty > 0
+        ? { playerName: targetPlayer.name, amount: pairPenalty }
+        : undefined,
   };
 }
 

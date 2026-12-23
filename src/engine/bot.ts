@@ -4,6 +4,7 @@ import {
   drawFromDiscard,
   getPrevSeat,
   getRackTiles,
+  layoffPairToPlayer,
   layoffTileToMeld,
   openMelds,
   openPairs,
@@ -249,9 +250,8 @@ export function runBotStep(state: GameState): BotStepOutcome {
     }
   }
 
-  // 2B. If already opened in MELDS: open additional valid melds & lay off compatible tiles
+  // 2B. If already opened in MELDS: open additional valid melds (and optionally lay off pairs onto a pair-opener!)
   if (activePlayer().openedMode === 'melds' && current.turnPhase === 'play') {
-    // Open any new melds in hand
     const hand = getRackTiles(activePlayer().rack);
     const extraMelds = findBestMelds(hand, current.okeyConfig, false);
     if (extraMelds.melds.length > 0) {
@@ -265,7 +265,49 @@ export function runBotStep(state: GameState): BotStepOutcome {
       }
     }
 
-    // Iteratively lay off tiles onto any table meld (respecting dual-tile group Okey steal & max-2 opponent run limit!)
+    // If another player opened pairs, bot (in melds mode) can lay off pairs onto them (preferring opponent first!)
+    const pairOpeners = current.players
+      .filter((p) => p.id !== activePlayer().id && p.openedMode === 'pairs')
+      .sort((a, b) => {
+        const aIsOpp = !(current.settings.gameMode === 'team' && a.teamId === activePlayer().teamId);
+        const bIsOpp = !(current.settings.gameMode === 'team' && b.teamId === activePlayer().teamId);
+        return Number(bIsOpp) - Number(aIsOpp);
+      });
+    if (pairOpeners.length > 0 && current.turnPhase === 'play') {
+      const remHand = getRackTiles(activePlayer().rack);
+      const availPairs = findBestPairs(remHand, current.okeyConfig, false);
+      for (const pair of availPairs.pairs) {
+        if (current.turnPhase !== 'play') break;
+        const res = layoffPairToPlayer(current, pair, pairOpeners[0].id);
+        if (!res.error) {
+          current = res.state;
+          lastEvent = res.event;
+          if (current.turnPhase === 'round_over') {
+            return { state: current, chatLine: 'Çift işleyip bitirdim! 🏆', event: 'round_over' };
+          }
+        }
+      }
+    }
+  }
+
+  // 2C. If already opened in PAIRS: drop any additional pairs onto own front
+  if (activePlayer().openedMode === 'pairs' && current.turnPhase === 'play') {
+    const hand = getRackTiles(activePlayer().rack);
+    const extraPairs = findBestPairs(hand, current.okeyConfig, false);
+    if (extraPairs.pairs.length > 0) {
+      const res = openPairs(current, extraPairs.pairs);
+      if (!res.error) {
+        current = res.state;
+        lastEvent = res.event;
+        if (current.turnPhase === 'round_over') {
+          return { state: current, chatLine: 'Çiftlerle bitirdim! 🎉', event: 'round_over' };
+        }
+      }
+    }
+  }
+
+  // 2D. Normal İşleme: BOTH 'melds' AND 'pairs' openers can lay off normal tiles onto table runs/groups & steal Okeys!
+  if (activePlayer().openedMode !== 'none' && current.turnPhase === 'play') {
     let madeProgress = true;
     let safety = 0;
     while (madeProgress && safety < 20 && current.turnPhase === 'play') {
@@ -273,7 +315,6 @@ export function runBotStep(state: GameState): BotStepOutcome {
       safety++;
       const remaining = getRackTiles(activePlayer().rack);
 
-      // First check dual-tile Okey steal from any 3-tile group
       for (const tm of current.tableMelds) {
         if (tryDualGroupOkeySteal(remaining, tm, current.okeyConfig)) {
           const res = stealGroupOkeyWithBothColors(current, tm.id);
@@ -295,7 +336,6 @@ export function runBotStep(state: GameState): BotStepOutcome {
       }
       if (madeProgress) continue;
 
-      // Try non-jokers first so run Okey swap works before burning a joker
       const ordered = [...remaining].sort(
         (a, b) =>
           Number(isRealOkey(a, current.okeyConfig)) -
@@ -304,9 +344,12 @@ export function runBotStep(state: GameState): BotStepOutcome {
 
       for (const tile of ordered) {
         for (const tm of current.tableMelds) {
-          // Respect max 2 tiles onto any single opponent run per turn
-          if (
+          const tmOwner = current.players.find((p) => p.id === tm.ownerId);
+          const isOpp =
             tm.ownerId !== activePlayer().id &&
+            !(current.settings.gameMode === 'team' && tmOwner && tmOwner.teamId === activePlayer().teamId);
+          if (
+            isOpp &&
             tm.type === 'run' &&
             (current.turnLayoffCounts[tm.id] ?? 0) >= 2
           ) {
@@ -334,22 +377,6 @@ export function runBotStep(state: GameState): BotStepOutcome {
           }
         }
         if (madeProgress) break;
-      }
-    }
-  }
-
-  // 2C. If already opened in PAIRS: drop any additional pairs
-  if (activePlayer().openedMode === 'pairs' && current.turnPhase === 'play') {
-    const hand = getRackTiles(activePlayer().rack);
-    const extraPairs = findBestPairs(hand, current.okeyConfig, false);
-    if (extraPairs.pairs.length > 0) {
-      const res = openPairs(current, extraPairs.pairs);
-      if (!res.error) {
-        current = res.state;
-        lastEvent = res.event;
-        if (current.turnPhase === 'round_over') {
-          return { state: current, chatLine: 'Çiftlerle bitirdim! 🎉', event: 'round_over' };
-        }
       }
     }
   }
