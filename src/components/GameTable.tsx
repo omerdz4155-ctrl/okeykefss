@@ -50,7 +50,7 @@ const OpponentCard: React.FC<{
 }> = ({ player, isActive, isPartner, turnTimeLeftMs, turnTimeLimitMs, chatBubble }) => {
   const secs = Math.ceil(turnTimeLeftMs / 1000);
   const pct = Math.max(0, Math.min(100, (turnTimeLeftMs / turnTimeLimitMs) * 100));
-  const timerUrgency = secs <= 5 ? 'critical' : secs <= 10 ? 'warn' : 'normal';
+  const timerUrgency = secs <= 10 ? 'critical' : secs <= 20 ? 'warn' : 'normal';
 
   return (
     <div className="opponent-seat-stack">

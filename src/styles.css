@@ -4449,6 +4449,30 @@ body,
   }
 }
 
+.inline-cancel-take-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(251, 191, 36, 0.65);
+  background: rgba(245, 158, 11, 0.22);
+  color: #fef3c7;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.inline-cancel-take-btn:hover {
+  background: rgba(245, 158, 11, 0.42);
+  color: #fff;
+  transform: translateY(-1px);
+}
+
 @media (max-width: 920px) {
   .lobby-stage {
     grid-template-columns: 1fr;

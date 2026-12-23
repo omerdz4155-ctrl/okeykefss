@@ -6,6 +6,7 @@ import {
   cancelDiscardTake,
   DEFAULT_SETTINGS,
   discardTile,
+  drawFromDeck,
   drawFromDiscard,
   getRackTiles,
   layoffPairToPlayer,
@@ -1391,5 +1392,71 @@ describe('17 Açar (Göbek 17) Okey Engine', () => {
     expect(partnerPairRes.error).toBeUndefined();
     expect(partnerPairRes.opponentPenalized).toBeUndefined();
     expect(partnerPairRes.state.players[2].totalPenalty).toBe(0); // Partner = 0 penalty!
+  });
+
+  it('penalizes Okey discard by Okey-color penalty (Blue=600) ONLY if next player does NOT take it (0 penalty if taken), and lets opened players return side-taken tiles via Geri Bırak', () => {
+    const blueCfg = buildOkeyConfig(makeTile('blue', 6)); // Blue Okey = Blue 7 -> 600 penalty!
+
+    // 1. Player 0 discards real Blue Okey (Blue 7), Player 1 does NOT take it (draws from deck) -> Player 0 pays +600!
+    let s1 = startNewRound({ starterIndex: 0 });
+    const realOkey = makeTile('blue', 7, 0);
+    const r0: (Tile | null)[] = Array(RACK_SIZE).fill(null);
+    r0[0] = realOkey;
+    r0[1] = makeTile('red', 5);
+    s1 = {
+      ...s1,
+      okeyConfig: blueCfg,
+      turnPhase: 'play',
+      players: s1.players.map((p, i) => (i === 0 ? { ...p, rack: r0 } : p)),
+    };
+
+    const discOkey = discardTile(s1, realOkey.id);
+    expect(discOkey.state.pendingOkeyDiscard?.throwerId).toBe('p-south');
+    expect(discOkey.state.players[0].totalPenalty).toBe(0); // Not penalized yet!
+
+    // Player 1 draws from center deck instead of taking the Okey -> Player 0 gets +600!
+    const deckDraw = drawFromDeck(discOkey.state);
+    expect(deckDraw.opponentPenalized).toEqual({ playerName: 'Sen', amount: 600 });
+    expect(deckDraw.state.players[0].totalPenalty).toBe(600);
+    expect(deckDraw.state.pendingOkeyDiscard).toBeNull();
+
+    // 2. If Player 1 TAKES the discarded Blue Okey from side -> Player 0 gets ZERO penalty!
+    const takeOkey = drawFromDiscard(discOkey.state);
+    expect(takeOkey.opponentPenalized).toBeUndefined();
+    expect(takeOkey.state.players[0].totalPenalty).toBe(0);
+    expect(takeOkey.state.pendingOkeyDiscard).toBeNull();
+
+    // 3. If Player 1 returns that Okey via Geri Bırak and THEN draws from deck -> Player 0 STILL gets +600!
+    const returnedOkey = cancelDiscardTake(takeOkey.state);
+    expect(returnedOkey.state.turnPhase).toBe('draw');
+    expect(returnedOkey.state.pendingOkeyDiscard?.throwerId).toBe('p-south');
+    const deckAfterReturn = drawFromDeck(returnedOkey.state);
+    expect(deckAfterReturn.state.players[0].totalPenalty).toBe(600);
+
+    // 4. Already-opened player takes Blue 11 from side, changes mind and clicks Geri Bırak -> 0 penalty to both!
+    let sOpen = startNewRound({ starterIndex: 0 });
+    const rOpen: (Tile | null)[] = Array(RACK_SIZE).fill(null);
+    rOpen[0] = makeTile('red', 4);
+    rOpen[1] = makeTile('black', 5);
+    sOpen = {
+      ...sOpen,
+      okeyConfig: blueCfg,
+      turnPhase: 'draw',
+      players: sOpen.players.map((p, i) =>
+        i === 0 ? { ...p, openedMode: 'melds', rack: rOpen } : p
+      ),
+      discards: {
+        ...sOpen.discards,
+        west: [makeTile('blue', 11)],
+      },
+    };
+    const took11Opened = drawFromDiscard(sOpen);
+    expect(took11Opened.state.players[3].totalPenalty).toBe(110); // Pre-applied to Selin
+    const cancelledOpened = cancelDiscardTake(took11Opened.state);
+    expect(cancelledOpened.error).toBeUndefined();
+    expect(cancelledOpened.state.turnPhase).toBe('draw');
+    expect(cancelledOpened.state.players[0].totalPenalty).toBe(0);
+    expect(cancelledOpened.state.players[3].totalPenalty).toBe(0); // Cleanly refunded on Geri Bırak!
+    expect(cancelledOpened.state.discards.west[cancelledOpened.state.discards.west.length - 1]?.value).toBe(11);
   });
 });

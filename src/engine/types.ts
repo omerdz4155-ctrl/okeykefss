@@ -173,6 +173,13 @@ export interface PenaltyEvent {
   amount: number;
 }
 
+export interface PendingOkeyDiscard {
+  tileId: string;
+  throwerId: string;
+  throwerName: string;
+  throwerSeat: SeatPosition;
+}
+
 export interface GameState {
   roundNumber: number;
   players: Player[]; // index 0: south (human), 1: east, 2: north, 3: west
@@ -187,6 +194,8 @@ export interface GameState {
   /** Opening meld threshold in raw tile-sum units (51 = 17, 52 = 17.1, 53 = 17.2, 54 = 18) */
   currentMeldThresholdRaw: number;
   currentPairsThreshold: number; // starts at 4, rises if progressiveMode
+  /** Tracks a discarded real Okey waiting for the next player: if NOT taken -> thrower pays Okey-color penalty (600/500/400/300); if taken -> 0 penalty! */
+  pendingOkeyDiscard: PendingOkeyDiscard | null;
   tookFromDiscard: {
     tileId: string;
     fromSeat: SeatPosition;
@@ -194,6 +203,7 @@ export interface GameState {
     tileValue: number;
     tileLabel: string;
     throwerPenalized?: boolean;
+    wasPendingOkeyDiscard?: PendingOkeyDiscard | null;
   } | null;
   lastDrawnTileId: string | null;
   lastDiscardedBy: SeatPosition | null;

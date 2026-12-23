@@ -200,6 +200,26 @@ class SoundEngine {
     osc.stop(now + 0.1);
   }
 
+  /** Crisp 2-pulse warning beep when only 10 seconds remain in the player's turn */
+  playLowTimeWarning() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [0, 0.14].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(987.77, now + offset); // B5 crisp alert
+      gain.gain.setValueAtTime(0.001, now + offset);
+      gain.gain.linearRampToValueAtTime(0.14, now + offset + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0008, now + offset + 0.11);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.12);
+    });
+  }
+
   /** Soft error thud */
   playError() {
     const ctx = this.ensureContext();

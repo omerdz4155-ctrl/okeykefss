@@ -265,6 +265,7 @@ export function startNewRound(options?: {
     turnLayoffCounts: {},
     currentMeldThresholdRaw: settings.initialThreshold * 3,
     currentPairsThreshold: settings.initialPairsThreshold,
+    pendingOkeyDiscard: null,
     tookFromDiscard: null,
     lastDrawnTileId: null,
     lastDiscardedBy: null,
@@ -310,6 +311,7 @@ function finalizeRound(
     turnPhase: 'round_over',
     roundSummary: summary,
     roundHistory: [...state.roundHistory, summary],
+    pendingOkeyDiscard: null,
     tookFromDiscard: null,
     actionLog: [
       ...state.actionLog.slice(-18),
@@ -324,19 +326,72 @@ export function drawFromDeck(state: GameState): ActionResult {
   if (state.turnPhase !== 'draw') {
     return { state, error: 'Şu an taş çekme aşamasında değilsiniz.' };
   }
+
+  // If the previous player threw a real OKEY and this player draws from the deck (did NOT take the Okey)
+  // -> Okey thrower immediately pays the Okey-color penalty (Mavi 600 / Kırmızı 500 / Siyah 400 / Sarı 300)!
+  let workingPlayers = state.players;
+  let workingPenaltyEvents = state.penaltyEvents;
+  let workingLog = state.actionLog;
+  let okeyThrowerPenalized: { playerName: string; amount: number } | undefined;
+
+  if (state.pendingOkeyDiscard) {
+    const { throwerId, throwerName } = state.pendingOkeyDiscard;
+    const okeyPenalty = state.okeyConfig.noOpenPenalty;
+    workingPlayers = workingPlayers.map((p) =>
+      p.id === throwerId
+        ? {
+            ...p,
+            midRoundPenalty: p.midRoundPenalty + okeyPenalty,
+            totalPenalty: p.totalPenalty + okeyPenalty,
+            lastActionText: `OKEY alınmadı (+${okeyPenalty} ceza)`,
+          }
+        : p
+    );
+    workingPenaltyEvents = [
+      ...workingPenaltyEvents,
+      {
+        id: `pen-okey-disc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        roundNumber: state.roundNumber,
+        playerId: throwerId,
+        playerName: throwerName,
+        reason: `Yere Okey Atma (Alınmadı • ${state.okeyConfig.colorLabel})`,
+        okeyColor: state.okeyConfig.okeyColor,
+        okeyLabel: state.okeyConfig.colorLabel,
+        amount: okeyPenalty,
+      },
+    ];
+    workingLog = [
+      ...workingLog.slice(-17),
+      `${throwerName} yere attığı OKEY alınmadığı için +${okeyPenalty} (${state.okeyConfig.colorLabel} Okey) ceza yedi!`,
+    ];
+    okeyThrowerPenalized = { playerName: throwerName, amount: okeyPenalty };
+  }
+
   if (state.drawPile.length === 0) {
     return {
-      state: finalizeRound(state, null, true, false),
+      state: finalizeRound(
+        {
+          ...state,
+          players: workingPlayers,
+          penaltyEvents: workingPenaltyEvents,
+          pendingOkeyDiscard: null,
+          actionLog: workingLog,
+        },
+        null,
+        true,
+        false
+      ),
+      opponentPenalized: okeyThrowerPenalized,
       event: 'round_over',
     };
   }
 
   const nextDrawPile = [...state.drawPile];
   const drawn = nextDrawPile.pop()!;
-  const player = state.players[state.currentPlayerIndex];
+  const player = workingPlayers[state.currentPlayerIndex];
   const updatedRack = insertTileIntoRack(player.rack, drawn);
 
-  const updatedPlayers = state.players.map((p, idx) =>
+  const updatedPlayers = workingPlayers.map((p, idx) =>
     idx === state.currentPlayerIndex
       ? { ...p, rack: updatedRack, lastActionText: 'Desteden çekti' }
       : p
@@ -346,15 +401,18 @@ export function drawFromDeck(state: GameState): ActionResult {
     state: {
       ...state,
       players: updatedPlayers,
+      penaltyEvents: workingPenaltyEvents,
       drawPile: nextDrawPile,
       turnPhase: 'play',
+      pendingOkeyDiscard: null,
       tookFromDiscard: null,
       lastDrawnTileId: drawn.id,
       actionLog: [
-        ...state.actionLog.slice(-18),
+        ...workingLog.slice(-18),
         `${player.name} desteden taş çekti.`,
       ],
     },
+    opponentPenalized: okeyThrowerPenalized,
     event: 'draw',
   };
 }
@@ -377,10 +435,22 @@ export function drawFromDiscard(state: GameState): ActionResult {
   const tileValue = getTilePenaltyValue(taken, state.okeyConfig);
   const tileLabel = formatTileShort(taken, state.okeyConfig);
 
-  // If the taker is ALREADY opened, the tile is kept immediately -> thrower immediately pays tileValue * 10!
-  // If the taker is UNOPENED, the penalty is applied only when the taker successfully opens (not if returned!).
+  // Check if the taken tile is a discarded real OKEY -> if taken, ZERO penalty to thrower!
+  const isTakenPendingOkey =
+    isRealOkey(taken, state.okeyConfig) ||
+    Boolean(state.pendingOkeyDiscard && state.pendingOkeyDiscard.tileId === taken.id);
+  const capturedPendingOkey =
+    state.pendingOkeyDiscard && state.pendingOkeyDiscard.tileId === taken.id
+      ? state.pendingOkeyDiscard
+      : null;
+
+  // If the taker is ALREADY opened and it's a normal tile (NOT a real Okey), thrower pays tileValue * 10
+  // (and if taker later clicks "Geri Bırak", it is refunded cleanly!).
+  // If it IS a real Okey -> ZERO penalty to thrower ("eğer kullanıcı aldıysa kişiye ceza yazılmaz")!
   const immediateThrowerPenalty =
-    player.openedMode !== 'none' && fromPlayer ? tileValue * 10 : 0;
+    !isTakenPendingOkey && player.openedMode !== 'none' && fromPlayer
+      ? tileValue * 10
+      : 0;
 
   const nextPenaltyEvents =
     immediateThrowerPenalty > 0 && fromPlayer
@@ -427,6 +497,7 @@ export function drawFromDiscard(state: GameState): ActionResult {
       },
       penaltyEvents: nextPenaltyEvents,
       turnPhase: 'play',
+      pendingOkeyDiscard: null,
       tookFromDiscard: fromPlayer
         ? {
             tileId: taken.id,
@@ -435,6 +506,7 @@ export function drawFromDiscard(state: GameState): ActionResult {
             tileValue,
             tileLabel,
             throwerPenalized: immediateThrowerPenalty > 0,
+            wasPendingOkeyDiscard: capturedPendingOkey,
           }
         : null,
       lastDrawnTileId: taken.id,
@@ -464,7 +536,14 @@ export function cancelDiscardTake(state: GameState): ActionResult {
     return { state, error: 'Geri bırakılacak yandan taş yok.' };
   }
   const player = state.players[state.currentPlayerIndex];
-  const { tileId, fromSeat, fromPlayerId, tileValue, throwerPenalized } = state.tookFromDiscard;
+  const {
+    tileId,
+    fromSeat,
+    fromPlayerId,
+    tileValue,
+    throwerPenalized,
+    wasPendingOkeyDiscard,
+  } = state.tookFromDiscard;
   const { nextRack, removed } = removeTileFromRack(player.rack, tileId);
   if (!removed) {
     return { state, error: 'Taş ıstakada bulunamadı.' };
@@ -514,6 +593,7 @@ export function cancelDiscardTake(state: GameState): ActionResult {
         [fromSeat]: [...state.discards[fromSeat], removed],
       },
       turnPhase: 'draw',
+      pendingOkeyDiscard: wasPendingOkeyDiscard ?? state.pendingOkeyDiscard,
       tookFromDiscard: null,
       lastDrawnTileId: null,
       actionLog: [
@@ -725,6 +805,9 @@ export function openMelds(
           players: penalizedPlayers,
           discards: nextDiscards,
           turnPhase: returnedSideTile ? 'draw' : state.turnPhase,
+          pendingOkeyDiscard: returnedSideTile
+            ? state.tookFromDiscard?.wasPendingOkeyDiscard ?? state.pendingOkeyDiscard
+            : state.pendingOkeyDiscard,
           tookFromDiscard: returnedSideTile ? null : state.tookFromDiscard,
           lastDrawnTileId: returnedSideTile ? null : state.lastDrawnTileId,
           penaltyEvents: [...state.penaltyEvents, penaltyEvent],
@@ -768,7 +851,10 @@ export function openMelds(
     state.tookFromDiscard && usedTileIds.has(state.tookFromDiscard.tileId)
   );
   const sideThrower =
-    usedSideTile && state.tookFromDiscard && !state.tookFromDiscard.throwerPenalized
+    usedSideTile &&
+    state.tookFromDiscard &&
+    !state.tookFromDiscard.throwerPenalized &&
+    !state.tookFromDiscard.wasPendingOkeyDiscard
       ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
       : undefined;
   const sideThrowerPenalty =
@@ -972,6 +1058,9 @@ export function openPairs(
         players: penalizedPlayers,
         discards: nextDiscards,
         turnPhase: returnedSideTile ? 'draw' : state.turnPhase,
+        pendingOkeyDiscard: returnedSideTile
+          ? state.tookFromDiscard?.wasPendingOkeyDiscard ?? state.pendingOkeyDiscard
+          : state.pendingOkeyDiscard,
         tookFromDiscard: returnedSideTile ? null : state.tookFromDiscard,
         lastDrawnTileId: returnedSideTile ? null : state.lastDrawnTileId,
         penaltyEvents: [...state.penaltyEvents, penaltyEvent],
@@ -1015,7 +1104,10 @@ export function openPairs(
     state.tookFromDiscard && usedTileIds.has(state.tookFromDiscard.tileId)
   );
   const sideThrower =
-    usedSideTile && state.tookFromDiscard && !state.tookFromDiscard.throwerPenalized
+    usedSideTile &&
+    state.tookFromDiscard &&
+    !state.tookFromDiscard.throwerPenalized &&
+    !state.tookFromDiscard.wasPendingOkeyDiscard
       ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
       : undefined;
   const sideThrowerPenalty =
@@ -1166,7 +1258,8 @@ export function stealGroupOkeyWithBothColors(
   const sideThrowerSteal =
     usedSideTileInSteal &&
     state.tookFromDiscard &&
-    !state.tookFromDiscard.throwerPenalized
+    !state.tookFromDiscard.throwerPenalized &&
+    !state.tookFromDiscard.wasPendingOkeyDiscard
       ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
       : undefined;
   const sideThrowerStealPenalty =
@@ -1349,7 +1442,8 @@ export function layoffTileToMeld(
   const sideThrowerLayoff =
     usedSideTileInLayoff &&
     state.tookFromDiscard &&
-    !state.tookFromDiscard.throwerPenalized
+    !state.tookFromDiscard.throwerPenalized &&
+    !state.tookFromDiscard.wasPendingOkeyDiscard
       ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
       : undefined;
   const sideThrowerLayoffPenalty =
@@ -1501,6 +1595,8 @@ export function discardTile(state: GameState, tileId: string): ActionResult {
         players: updatedPlayers,
         discards: updatedDiscards,
         turnPhase: 'draw',
+        pendingOkeyDiscard:
+          state.tookFromDiscard.wasPendingOkeyDiscard ?? state.pendingOkeyDiscard,
         tookFromDiscard: null,
         lastDrawnTileId: null,
         penaltyEvents: [...state.penaltyEvents, penaltyEvent],
@@ -1614,6 +1710,8 @@ export function discardTile(state: GameState, tileId: string): ActionResult {
     };
   }
 
+  const discardedRealOkey = isRealOkey(removed, state.okeyConfig);
+
   return {
     state: {
       ...state,
@@ -1623,6 +1721,14 @@ export function discardTile(state: GameState, tileId: string): ActionResult {
       currentPlayerIndex: (state.currentPlayerIndex + 1) % 4,
       turnPhase: 'draw',
       turnLayoffCounts: {},
+      pendingOkeyDiscard: discardedRealOkey
+        ? {
+            tileId: removed.id,
+            throwerId: player.id,
+            throwerName: player.name,
+            throwerSeat: player.seat,
+          }
+        : null,
       tookFromDiscard: null,
       lastDrawnTileId: null,
       lastDiscardedBy: player.seat,
@@ -1630,6 +1736,8 @@ export function discardTile(state: GameState, tileId: string): ActionResult {
         ...state.actionLog.slice(-18),
         unusedSidePenalty > 0 && unusedSideTileLabel
           ? `${player.name} yandan aldığı ${unusedSideTileLabel} taşını kullanmadan ${formatTileShort(removed, state.okeyConfig)} attı! (+${unusedSidePenalty} ceza)`
+          : discardedRealOkey
+          ? `${player.name} yere OKEY attı! (Sonraki oyuncu almazsa +${state.okeyConfig.noOpenPenalty} ceza)`
           : `${player.name} ${formatTileShort(removed, state.okeyConfig)} attı.`,
       ],
     },
@@ -1888,7 +1996,10 @@ export function layoffPairToPlayer(
     state.tookFromDiscard && usedIds.has(state.tookFromDiscard.tileId)
   );
   const sideThrower =
-    usedSideTile && state.tookFromDiscard && !state.tookFromDiscard.throwerPenalized
+    usedSideTile &&
+    state.tookFromDiscard &&
+    !state.tookFromDiscard.throwerPenalized &&
+    !state.tookFromDiscard.wasPendingOkeyDiscard
       ? state.players.find((p) => p.id === state.tookFromDiscard!.fromPlayerId)
       : undefined;
   const sideThrowerPenalty =

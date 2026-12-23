@@ -560,23 +560,34 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
               ? gameState.tookFromDiscard
                 ? human.openedMode === 'none'
                   ? `⚡ Yandan ${gameState.tookFromDiscard.tileLabel} aldın! Kullanarak elini aç veya "Geri Bırak" yap (kullanmazsan +${gameState.tookFromDiscard.tileValue * 10} ceza).`
-                  : `⚠️ Yandan aldığın ${gameState.tookFromDiscard.tileLabel} taşını bu tur kullanmazsan +${gameState.tookFromDiscard.tileValue * 10} ceza yersin!`
+                  : `⚠️ Yandan ${gameState.tookFromDiscard.tileLabel} aldın! Kullanmazsan +${gameState.tookFromDiscard.tileValue * 10} ceza — istemiyorsan "Geri Bırak" yap.`
                 : selectedTile
                 ? '👆 Istakada istediğin boş yere tıkla/sürükle, ya da sağ köşeden taş at.'
                 : '✨ Sıra sende! Taşları sürükleyip diz, per aç veya 1 taş at.'
               : `⏳ ${activePlayerName} düşünüyor...`}
           </span>
+          {gameState.tookFromDiscard && isPlayPhase && (
+            <button
+              type="button"
+              className="inline-cancel-take-btn"
+              onClick={onCancelTake}
+              title="Yandan aldığın taşı kullanmak istemiyorsan cezasız geri bırak"
+            >
+              <Undo2 size={12} />
+              <span>Geri Bırak</span>
+            </button>
+          )}
         </div>
 
-        {/* 30-Second Turn Countdown Bar for Active Turn */}
+        {/* 60-Second (1 Min) Turn Countdown Bar for Active Turn (Critical Pulse at <= 10s!) */}
         {isHumanTurn && gameState.turnPhase !== 'round_over' && (() => {
           const secs = Math.ceil(turnTimeLeftMs / 1000);
           const pct = Math.max(0, Math.min(100, (turnTimeLeftMs / turnTimeLimitMs) * 100));
-          const urgency = secs <= 5 ? 'critical' : secs <= 10 ? 'warn' : 'normal';
+          const urgency = secs <= 10 ? 'critical' : secs <= 20 ? 'warn' : 'normal';
           return (
             <div
               className={`turn-timer-pill ${urgency}`}
-              title="30 saniye içinde taş atmazsan ıstakadan otomatik taş atılır"
+              title="1 dakika (60 sn) içinde taş atmazsan ıstakadan otomatik taş atılır"
             >
               <div className="turn-timer-top">
                 <span className="turn-timer-label">
@@ -821,11 +832,11 @@ export const PlayerRack: React.FC<PlayerRackProps> = ({
             </button>
           ) : null}
 
-          {gameState.tookFromDiscard && isPlayPhase && human.openedMode === 'none' ? (
+          {gameState.tookFromDiscard && isPlayPhase && !canAutoLayoffNow ? (
             <button
               className="rack-action-btn cancel-btn"
               onClick={onCancelTake}
-              title="Açmaya çalışmadan yandan aldığın taşı cezasız geri bırak ve desteden çek"
+              title="Yandan aldığın taşı kullanmak istemiyorsan cezasız geri bırak ve desteden çek"
             >
               <Undo2 size={15} />
               <span>Geri Bırak</span>

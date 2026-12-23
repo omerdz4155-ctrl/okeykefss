@@ -76,7 +76,7 @@ import {
   subscribeLiveMatchEvents,
 } from './utils/sessionPersistence';
 
-const TURN_TIME_LIMIT_MS = 30_000;
+const TURN_TIME_LIMIT_MS = 60_000;
 
 function getTimeStr(): string {
   const d = new Date();
@@ -517,7 +517,7 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [screen, isMatchCoordinator, gameState, commitCanonicalState, myPlayerId, pushChat]);
 
-  // 30-second per-turn countdown timer -> auto-discards a tile from rack if time expires!
+  // 60-second (1 min) per-turn countdown timer -> warns at 10s left & auto-discards if time expires!
   const isRoundOver = gameState.turnPhase === 'round_over';
   useEffect(() => {
     if (screen !== 'game' || isRoundOver) {
@@ -528,10 +528,27 @@ export const App: React.FC = () => {
     const deadline = Date.now() + TURN_TIME_LIMIT_MS;
     setTurnTimeLeftMs(TURN_TIME_LIMIT_MS);
     let fired = false;
+    let warned10 = false;
 
     const intervalId = window.setInterval(() => {
       const remaining = Math.max(0, deadline - Date.now());
       setTurnTimeLeftMs(remaining);
+
+      if (remaining <= 10_000 && remaining > 0 && !warned10) {
+        warned10 = true;
+        const latest = gameStateRef.current;
+        const isMyManualTurn =
+          latest.turnPhase !== 'round_over' &&
+          latest.currentPlayerIndex === mySeatIndex &&
+          !latest.players[mySeatIndex]?.botTakeover;
+        if (isMyManualTurn) {
+          soundEngine.playLowTimeWarning();
+          showToast(
+            '⏰ Son 10 saniye! Taş atmazsan ıstakadan otomatik taş atılacak!',
+            'error'
+          );
+        }
+      }
 
       if (remaining <= 0 && !fired) {
         fired = true;
@@ -565,17 +582,17 @@ export const App: React.FC = () => {
         const tileTag = res.autoDiscardedLabel ?? 'bir taş';
         if (res.unusedSideTileLabel && res.penaltyApplied) {
           showToast(
-            `⏱ Süre doldu! ${timedOutPlayer.name} için ${tileTag} otomatik atıldı ve kullanılmayan ${res.unusedSideTileLabel} için +${res.penaltyApplied} ceza yazıldı.`,
+            `⏱ 1 dk süre doldu! ${timedOutPlayer.name} için ${tileTag} otomatik atıldı ve kullanılmayan ${res.unusedSideTileLabel} için +${res.penaltyApplied} ceza yazıldı.`,
             'error'
           );
         } else if (res.penaltyApplied) {
           showToast(
-            `⏱ Süre doldu! +${res.penaltyApplied} ceza yazıldı ve ıstakadan ${tileTag} otomatik atıldı.`,
+            `⏱ 1 dk süre doldu! +${res.penaltyApplied} ceza yazıldı ve ıstakadan ${tileTag} otomatik atıldı.`,
             'error'
           );
         } else {
           showToast(
-            `⏱ 30 sn doldu! ${isMyTurn ? 'Istakandan' : `${timedOutPlayer.name} için`} ${tileTag} otomatik atıldı.`,
+            `⏱ 1 dk süre doldu! ${isMyTurn ? 'Istakandan' : `${timedOutPlayer.name} için`} ${tileTag} otomatik atıldı.`,
             'info'
           );
         }
@@ -1119,6 +1136,20 @@ export const App: React.FC = () => {
     }
     soundEngine.playTileClack();
     commitCanonicalState(res.state);
+    if (res.opponentPenalized) {
+      soundEngine.playError();
+      showToast(
+        `⚠️ ${res.opponentPenalized.playerName} yere attığı OKEY alınmadığı için +${res.opponentPenalized.amount} ceza yedi!`,
+        'info'
+      );
+      pushChat({
+        senderId: 'system',
+        senderName: 'Sistem',
+        senderAvatar: '⚠️',
+        isSystem: true,
+        text: `${res.opponentPenalized.playerName} yere attığı OKEY alınmadığı için +${res.opponentPenalized.amount} ceza yedi!`,
+      });
+    }
     if (res.event === 'round_over') {
       soundEngine.playRoundWin(false);
     }
