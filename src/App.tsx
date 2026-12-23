@@ -1652,7 +1652,6 @@ export const App: React.FC = () => {
             onOpenScoreboard={() => setScoreboardOpen(true)}
             onOpenCustomize={() => setCustomizeOpen(true)}
             onOpenRules={() => setRulesOpen(true)}
-            onNewRound={handleNextRound}
             onLeaveRoom={handleLeaveRoom}
             onToggleBotTakeover={handleToggleSelfBotTakeover}
           />

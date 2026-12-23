@@ -8,7 +8,6 @@ import {
   LogOut,
   MessageSquare,
   Palette,
-  RotateCcw,
   Trophy,
   Volume2,
   VolumeX,
@@ -29,7 +28,6 @@ interface TopBarProps {
   onOpenScoreboard: () => void;
   onOpenCustomize: () => void;
   onOpenRules: () => void;
-  onNewRound: () => void;
   onLeaveRoom: () => void;
   onToggleBotTakeover: () => void;
 }
@@ -45,7 +43,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenScoreboard,
   onOpenCustomize,
   onOpenRules,
-  onNewRound,
   onLeaveRoom,
   onToggleBotTakeover,
 }) => {
@@ -265,10 +262,6 @@ export const TopBar: React.FC<TopBarProps> = ({
           title="17 Açar Kuralları"
         >
           <HelpCircle size={16} />
-        </button>
-
-        <button className="hud-btn" onClick={onNewRound} title="Yeni El Dağıt">
-          <RotateCcw size={16} />
         </button>
       </div>
     </header>
